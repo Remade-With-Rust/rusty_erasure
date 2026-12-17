@@ -416,6 +416,69 @@ pub(crate) mod imp {
         }
     }
 
+    /// The 32-byte blocks of a three- or four-row SSSE3 group; returns the
+    /// bytes done. See the gate in [`encode_group_ssse3`].
+    ///
+    /// # Safety
+    /// As [`encode_group_ssse3`].
+    #[target_feature(enable = "ssse3")]
+    #[inline(never)]
+    #[allow(clippy::needless_range_loop)] // `r` addresses the table block too
+    unsafe fn encode_wide_ssse3<const R: usize>(
+        gftbls: &[u8],
+        data: &[&[u8]],
+        out: &mut [&mut [u8]],
+    ) -> usize {
+        let k = data.len();
+        let len = out[0].len();
+        let mask = _mm_set1_epi8(0x0f);
+        let mut i = 0usize;
+        while i + 32 <= len {
+            let mut acc0 = [_mm_setzero_si128(); R];
+            let mut acc1 = [_mm_setzero_si128(); R];
+            for (j, src) in data.iter().enumerate() {
+                // SAFETY: i + 32 <= len == src.len() (asserted by the wrapper).
+                let (s0, s1) = unsafe {
+                    (
+                        _mm_loadu_si128(src.as_ptr().add(i) as *const __m128i),
+                        _mm_loadu_si128(src.as_ptr().add(i + 16) as *const __m128i),
+                    )
+                };
+                let lo0 = _mm_and_si128(s0, mask);
+                let hi0 = _mm_and_si128(_mm_srli_epi64::<4>(s0), mask);
+                let lo1 = _mm_and_si128(s1, mask);
+                let hi1 = _mm_and_si128(_mm_srli_epi64::<4>(s1), mask);
+                for r in 0..R {
+                    // SAFETY: (r*k + j + 1) * 32 <= gftbls.len() (asserted).
+                    let (tlo, thi) = unsafe {
+                        let t = gftbls.as_ptr().add((r * k + j) * TABLE_BYTES);
+                        (
+                            _mm_loadu_si128(t as *const __m128i),
+                            _mm_loadu_si128(t.add(16) as *const __m128i),
+                        )
+                    };
+                    acc0[r] = _mm_xor_si128(
+                        acc0[r],
+                        _mm_xor_si128(_mm_shuffle_epi8(tlo, lo0), _mm_shuffle_epi8(thi, hi0)),
+                    );
+                    acc1[r] = _mm_xor_si128(
+                        acc1[r],
+                        _mm_xor_si128(_mm_shuffle_epi8(tlo, lo1), _mm_shuffle_epi8(thi, hi1)),
+                    );
+                }
+            }
+            for r in 0..R {
+                // SAFETY: i + 32 <= len == out[r].len() (asserted).
+                unsafe {
+                    _mm_storeu_si128(out[r].as_mut_ptr().add(i) as *mut __m128i, acc0[r]);
+                    _mm_storeu_si128(out[r].as_mut_ptr().add(i + 16) as *mut __m128i, acc1[r]);
+                }
+            }
+            i += 32;
+        }
+        i
+    }
+
     /// Encode a group of `R` rows fused: double chunks, single chunks, then a
     /// tail that re-encodes the last 16 bytes as one whole vector (encode
     /// overwrites), or overlapped partial loads for shards under 16 bytes.
@@ -435,12 +498,18 @@ pub(crate) mod imp {
         out: &mut [&mut [u8]],
     ) {
         let len = out[0].len();
-        let ops: [*mut u8; R] = core::array::from_fn(|r| out[r].as_mut_ptr());
         let tp = gftbls.as_ptr();
         let mut i = 0usize;
         // SAFETY: every step stays at or below `len`, which the wrapper
         // asserted equals every slice's length; tables asserted likewise.
         unsafe {
+            // Gated on the row count, a const, so the test is free: three and
+            // four rows do better in the zero-accumulator loop, and only when
+            // it has a frame of its own (inlined here it spills, +17%).
+            if R >= 3 {
+                i = encode_wide_ssse3::<R>(gftbls, data, out);
+            }
+            let ops: [*mut u8; R] = core::array::from_fn(|r| out[r].as_mut_ptr());
             let end = i + (len - i) / 32 * 32;
             while i < end {
                 ssse3_step::<R, 2>(tp, data, &ops, i);
