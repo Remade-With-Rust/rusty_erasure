@@ -30,6 +30,17 @@ pub mod aarch64;
     target_arch = "aarch64",
     all(target_arch = "wasm32", target_feature = "simd128")
 ))]
+mod check;
+#[cfg(any(
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
+mod shape;
+#[cfg(any(
+    target_arch = "aarch64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
 mod tail;
 pub mod wasm;
 pub mod x86;
@@ -40,6 +51,10 @@ pub static ACCEL_CENSUS_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// The `(xor_gen, pq_gen)` function pair a RAID dispatch returns.
 pub type RaidKernels = (fn(&[&[u8]], &mut [u8]), fn(&[&[u8]], &mut [u8], &mut [u8]));
+
+/// The `(xor_check, pq_check)` pair a RAID check dispatch returns: `true` means
+/// consistent. Callers guarantee two or more vectors of equal length.
+pub type RaidCheckKernels = (fn(&[&[u8]]) -> bool, fn(&[&[u8]], &[u8], &[u8]) -> bool);
 
 /// The best kernel set for the running CPU on THIS architecture, or `None`
 /// when no SIMD set applies — callers fall back to `Kernels::scalar()`.
@@ -81,6 +96,31 @@ pub fn raid_kernels() -> Option<RaidKernels> {
     #[cfg(target_arch = "wasm32")]
     {
         wasm::raid_kernels()
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "wasm32"
+    )))]
+    {
+        None
+    }
+}
+
+/// The best RAID checker pair for this architecture, or `None` when only the
+/// scalar core applies.
+pub fn raid_check_kernels() -> Option<RaidCheckKernels> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        x86::raid_check_kernels()
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        aarch64::raid_check_kernels()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        wasm::raid_check_kernels()
     }
     #[cfg(not(any(
         target_arch = "x86_64",

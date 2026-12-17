@@ -177,3 +177,92 @@ fn arch_raid_kernels_match_core() {
         }
     }
 }
+
+/// The dispatched checkers on this arch: a good stripe passes, and a flipped
+/// bit at any byte of any vector fails.
+#[test]
+fn arch_raid_checkers_catch_every_byte() {
+    let Some((xor_check, pq_check)) = rusty_erasure_accel::raid_check_kernels() else {
+        assert!(
+            std::env::var_os("RUSTY_ERASURE_REQUIRE_ACCEL").is_none(),
+            "RUSTY_ERASURE_REQUIRE_ACCEL is set but no RAID checkers were dispatched"
+        );
+        return;
+    };
+    let mut rng = Rng(0xC4EC_0002);
+    let lens: &[usize] = if cfg!(miri) {
+        &[1, 15, 33]
+    } else {
+        &[0, 1, 7, 8, 15, 16, 17, 31, 32, 33, 130, 257, 1025]
+    };
+    for &len in lens {
+        let n = 3;
+        let mut v: Vec<Vec<u8>> = (0..n).map(|_| rng.bytes(len)).collect();
+        let (mut p, mut q) = (vec![0u8; len], vec![0u8; len]);
+        {
+            let refs: Vec<&[u8]> = v.iter().map(|s| s.as_slice()).collect();
+            rusty_erasure_core::raid::pq_gen(&refs, &mut p, &mut q).expect("core pq");
+        }
+        v.push(p);
+        v.push(q);
+        let run = |v: &[Vec<u8>]| {
+            let r: Vec<&[u8]> = v.iter().map(|s| s.as_slice()).collect();
+            (xor_check(&r[..=n]), pq_check(&r[..n], r[n], r[n + 1]))
+        };
+        assert_eq!(run(&v), (true, true), "len={len}");
+        for vi in 0..n + 2 {
+            for b in 0..len {
+                v[vi][b] ^= 1;
+                assert_eq!(run(&v), (vi == n + 1, false), "len={len} {vi}/{b}");
+                v[vi][b] ^= 1;
+            }
+        }
+    }
+}
+
+/// Encodes that are secretly XOR or P+Q take the RAID kernels; matrices one
+/// coefficient away from that shape must not.
+#[test]
+fn arch_raid_shaped_encodes_match_scalar() {
+    let Some(simd) = require_accel_or_skip(rusty_erasure_accel::kernels()) else {
+        return;
+    };
+    let scalar = Kernels::scalar();
+    let mut rng = Rng(0x5AFE_0010);
+    for len in [0usize, 1, 15, 16, 31, 32, 33, 128] {
+        for k in [1usize, 2, 9] {
+            let ones = vec![1u8; k];
+            let mut pq = ones.clone();
+            let mut c = 1u8;
+            for _ in 0..k {
+                pq.push(c);
+                c = rusty_erasure_core::gf::mul(c, 2);
+            }
+            let mut cases = vec![ones.clone(), pq.clone(), [&pq[..], &ones[..]].concat()];
+            for base in [ones, pq] {
+                for at in [0, k - 1, base.len() - 1] {
+                    let mut near = base.clone();
+                    near[at] ^= 3;
+                    cases.push(near);
+                }
+            }
+            let data: Vec<Vec<u8>> = (0..k).map(|_| rng.bytes(len)).collect();
+            let refs: Vec<&[u8]> = data.iter().map(|d| d.as_slice()).collect();
+            for coeffs in cases {
+                let rows = coeffs.len() / k;
+                let run = |set: &Kernels, fill: u8| {
+                    let mut out = vec![vec![fill; len]; rows];
+                    let mut r: Vec<&mut [u8]> = out.iter_mut().map(|x| &mut x[..]).collect();
+                    (set.encode)(&(set.init)(&coeffs), &refs, &mut r);
+                    out
+                };
+                assert_eq!(
+                    run(&scalar, 0),
+                    run(&simd, 0xAA),
+                    "{} k={k} len={len} {coeffs:?}",
+                    simd.name
+                );
+            }
+        }
+    }
+}

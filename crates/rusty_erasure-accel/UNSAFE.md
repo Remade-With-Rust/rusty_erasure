@@ -1,21 +1,20 @@
 # Unsafe inventory — `rusty_erasure-accel`
 
-**Last audited**: 2026-08-28 · **Next review**: with any new kernel, or 2027-02-28
+**Last audited**: 2026-12-17 · **Next review**: with any new kernel, or 2027-02-28
 
 This is the workspace's **only** unsafe crate. `cargo geiger` confirms the
 boundary holds: `rusty_erasure-core` 0/0, the `rusty_erasure` facade 0/0, and
-every unsafe expression in the tree (19 functions / 2048 expressions) lives
-here. Core and facade are `forbid(unsafe_code)`; the workspace lint table
+every unsafe expression in the tree lives here. Core and facade are `forbid(unsafe_code)`; the workspace lint table
 denies `unsafe_code` and this crate is the single sanctioned override.
 
 ## Counts
 
 | File | `unsafe {}` blocks | `// SAFETY:` comments | `unsafe fn` | `#[target_feature]` |
 |---|---|---|---|---|
-| `x86.rs` | 59 | 59 | 15 | 15 |
+| `x86.rs` | 55 | 55 | 35 | 14 |
 | `wasm.rs` | 13 | 13 | 2 | 5 |
 | `aarch64.rs` | 7 | 7 | 2 | 0 (NEON is baseline) |
-| `lib.rs` / `tail.rs` | 0 | — | 0 | — |
+| `lib.rs` / `tail.rs` / `check.rs` / `shape.rs` | 0 | — | 0 | — |
 
 `clippy::undocumented_unsafe_blocks = "deny"` is set **in this crate's own
 manifest** (a `[lints]` override drops the whole workspace table, so the lint
@@ -30,7 +29,7 @@ per-byte lookup, in the polynomial/table class the compiler cannot derive.
 Auto-vectorization is structurally unavailable; hand-written intrinsics are
 the only route, and the intrinsics are `unsafe` by signature.
 
-## The three classes of unsafe, and what backs each
+## The two classes of unsafe, and what backs each
 
 1. **CPU feature preconditions** (`#[target_feature(enable = "avx2")]`, …).
    Discharged by construction: these fn pointers are handed out **only** by
@@ -42,8 +41,17 @@ the only route, and the intrinsics are `unsafe` by signature.
    and the per-kernel `assert_eq!`s), and every loop bound is written so the
    access window (`i + 32 <= len`, `i + 128 <= n`) is inside the asserted
    region. Each block's `// SAFETY:` names the specific inequality.
-3. **One `transmute`** (`__m256i` → `[u64; 4]`, x86 register-lane tail): both
-   types are 32-byte, 32-aligned POD with no niches or padding.
+   Three window shapes exist besides the plain loop step, each with a Kani
+   proof in `rusty_erasure-core/src/proofs.rs`: the loop end computed once
+   (`precomputed_loop_end_is_in_bounds`), the last vector re-run over
+   `[n - w, n)` (`overlapped_tail_covers_the_remainder`), and partial loads
+   below one vector (`partial_load_windows_are_exact`). Table reads are raw
+   pointer reads, covered by the two table-offset proofs; they used to be
+   bounds-checked slices inside the innermost loop (LEDGER 2026-12-17).
+
+Most of the `unsafe fn`s are `#[inline(always)]` steps (`gfni_step`,
+`xor_step_avx2`, `gather`, ...) shared by every kernel that needs that shape,
+which is why there are more functions and fewer unsafe blocks than before.
 
 ## What makes this auditable rather than merely commented
 
@@ -55,6 +63,10 @@ gated byte-identical against the `forbid(unsafe_code)` scalar core**:
   counts straddling every fusion group, plus an exhaustive all-256-coefficient
   GFNI proof. Levels dispatch currently shadows (SSE2 under AVX2, AVX2-pq
   under GFNI-pq) are gated through `*_at` accessors so no kernel is untested.
+  `*_dense_lengths_match_scalar` runs every length 0..=200 on misaligned
+  buffers with guard bytes around each output, which is what sees a tail
+  window that lands one byte outside the shard. The checkers are tested by
+  flipping a bit at every byte of every vector.
 - `portable_matches_scalar.rs` — the same law on whatever set this arch
   selects; it is *the* gate on the arm64 and wasm CI jobs, and it asserts the
   reach census advanced.

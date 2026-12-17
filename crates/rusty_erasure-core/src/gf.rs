@@ -18,8 +18,8 @@ pub const POLY_REDUCTION: u8 = 0x1d;
 
 /// Double a field element (multiply by the generator, 2).
 #[inline]
-const fn double(x: u8) -> u8 {
-    (x << 1) ^ (if x & 0x80 != 0 { POLY_REDUCTION } else { 0 })
+pub(crate) const fn double(x: u8) -> u8 {
+    (x << 1) ^ ((x >> 7) * POLY_REDUCTION)
 }
 
 /// Exponent table, doubled to 510 entries so `log(a) + log(b)` (max 508)
@@ -50,6 +50,26 @@ const fn build_log(exp: &[u8; 510]) -> [u8; 256] {
 const EXP: [u8; 510] = build_exp();
 const LOG: [u8; 256] = build_log(&EXP);
 
+/// Every inverse, `INV[0] = 0` included: one load where the log/exp route
+/// takes a test and two.
+static INV: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut a = 1;
+    while a < 256 {
+        t[a] = EXP[255 - LOG[a] as usize];
+        a += 1;
+    }
+    t
+};
+
+/// The inverses of `i ^ 0, i ^ 1, ...`: one row of a Cauchy matrix.
+pub(crate) fn cauchy_row(row: &mut [u8], i: u8) {
+    // `j as u8` wraps past 256 columns; the constructors allow at most 254.
+    for (j, c) in row.iter_mut().enumerate() {
+        *c = INV[(i ^ j as u8) as usize];
+    }
+}
+
 /// Multiply two field elements. Byte-identical to ISA-L's `gf_mul` for every
 /// input pair (proven exhaustively against the golden table).
 #[inline]
@@ -71,6 +91,20 @@ pub const fn inv(a: u8) -> u8 {
         return 0;
     }
     EXP[255 - LOG[a as usize] as usize]
+}
+
+/// `dst ^= f * src`, element-wise: the row operation of elimination and of
+/// matrix products. `f`'s log is looked up once, not per element.
+pub(crate) fn add_scaled(dst: &mut [u8], src: &[u8], f: u8) {
+    if f == 0 {
+        return;
+    }
+    let lf = LOG[f as usize] as usize;
+    for (d, &x) in dst.iter_mut().zip(src) {
+        if x != 0 {
+            *d ^= EXP[lf + LOG[x as usize] as usize];
+        }
+    }
 }
 
 /// Table-free multiply: carry-less shift-and-XOR reduced by the polynomial.

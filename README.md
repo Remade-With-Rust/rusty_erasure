@@ -11,17 +11,29 @@ FREE RAG Converter Online -- <a href="https://RAGconverter.com">RAGconverter.com
 # rusty_erasure
 
 Intel [ISA-L](https://github.com/intel/isa-l)'s **erasure coding**, rebuilt in
-pure **Rust** — a matrix-flexible GF(2^8) **Reed-Solomon** engine with encode,
-incremental update and first-class recovery, plus RAID-6 P+Q. Byte-identical to
-ISA-L, faster than its hand-written AVX2-GFNI assembly, and it validates the
-parameters ISA-L leaves undefined. No C, no NASM, no GPL anywhere in the build.
+pure **Rust**, and **up to 1.5× faster than Intel's own hand-written AVX2-GFNI
+assembly** at encoding. Same bytes out, no C, no NASM, no GPL. A matrix-flexible
+GF(2^8) **Reed-Solomon** engine with encode, incremental update and first-class
+recovery, plus RAID-6 P+Q, and it validates the parameters ISA-L leaves
+undefined.
 
 ## ⚡ The headline
 
-- **Faster than Intel's own assembly**, on the same silicon, interleaved and
-  pinned: encode **1.09×–1.64×** across the corpus cells, RAID-6 `pq` **1.02×**,
-  recovery **1.22×–1.26×**. Every measured cross-implementation cell is
-  win-or-parity; the worst is 0.99×.
+- **We beat Intel's assembly on every encode we timed from 1,500 bytes up**:
+  **1.43×** on the standard (10,4) × 64 KiB stripe, **1.50×** at 1 MiB, and
+  **1.52×** on 1,500-byte shards, a length that is not a multiple of any vector
+  width. Same silicon, same core, interleaved runs.
+- **Recovery plans in 167 nanoseconds.** Lose 2 shards of a (10,4) stripe and the
+  decode matrix is ready **9.4× sooner** than ISA-L's; lose 4 of a (20,8) and it
+  is **30×**. We solve for what was lost, not for the whole stripe.
+- **RAID-6 checking at nearly twice ISA-L's speed**: `pq_check` **1.94×**,
+  `xor_check` **1.30×**.
+- **Less work, not just faster work.** A (10,4) × 4 KiB encode retires 16,992
+  instructions to ISA-L's 22,265. The counter that says so is
+  [in the repo](tools/bench/ir/README.md), so you can check.
+- **We publish the cells we lose, too.** Update, rebuild and P+Q generation tie;
+  RAID xor generation and 32-byte shards trail. They are all
+  [in the table](#performance-interleaved-pinned).
 - **Byte-identical to ISA-L**, proven rather than asserted: **902/902**
   full-grid configurations, **65,536/65,536** GF products, **1470/1470**
   exhaustive loss patterns.
@@ -34,44 +46,52 @@ parameters ISA-L leaves undefined. No C, no NASM, no GPL anywhere in the build.
   recovery and RAID-6 P+Q, each accelerated on x86-64 (SSSE3 / AVX2 /
   AVX2-GFNI), aarch64 NEON and wasm SIMD128 — the same code path proven
   byte-identical on all three.
-- **Evidence, not adjectives**: ten Kani proofs over the arithmetic the
+- **Evidence, not adjectives**: thirteen Kani proofs over the arithmetic the
   `unsafe` rests on, ASan fuzzing on x86 *and* aarch64, Miri that demonstrably
   reaches the SIMD kernels, and a full-grid conformance job that regenerates
   its vectors from upstream ISA-L on every run.
 
-> **Status: `0.4.1` — complete and conformant** (`0.4.0` is the current
-> crates.io release). Every kernel is deployed on every architecture it can run
-> on, RAID-6 included, and as of 0.4.1 the core also builds on 32-bit bare
-> metal. The public API is settled and **encoded output is frozen**: shards
-> written by any build stay readable, and stay byte-identical to ISA-L. Every
-> claim in this README has an entry in
-> [`corpus/LEDGER.md`](corpus/LEDGER.md) with the run that produced it — see
-> [CHANGELOG.md](CHANGELOG.md) for what each release added.
+> **Status: complete and conformant.** The performance numbers on this page are
+> for releases after `0.4.4` (see [CHANGELOG.md](CHANGELOG.md)). Every kernel is
+> deployed on every architecture it can run on, RAID-6 included, and the core
+> also builds on 32-bit bare metal. The public API is settled and **encoded
+> output is frozen**: shards written by any build stay readable, and stay
+> byte-identical to ISA-L. Every claim in this README has an entry in
+> [`corpus/LEDGER.md`](corpus/LEDGER.md) with the run that produced it.
 
-## Performance (interleaved, pinned, CPU-time)
+## Performance (interleaved, pinned)
 
 Measured against **ISA-L's own dispatched `avx2_gfni` assembly** on the same
-i7-14650HX, arms alternating ABBA inside one harness so session drift cancels,
-work identity gated by parity checksums. Source-bytes basis, best-of-3. Ratios
-above 1.00 mean this crate is faster.
+i7-14650HX. Both are static Linux binaries pinned to one core, arms alternating
+so drift cancels. Rates are source bytes, best of 9; the ratio is the median of
+the paired rounds. Above 1.00 this crate is faster.
 
 | Cell | rusty_erasure | ISA-L | Ratio |
 |---|--:|--:|--:|
-| S1 encode (4,2) 4 KiB | 59.35 GB/s | 54.46 | **1.09×** |
-| S2 encode (10,4) 64 KiB | 25.27 GB/s | 19.02 | **1.33×** |
-| S3 encode (10,4) 1 MiB | 21.65 GB/s | 13.22 | **1.64×** |
-| S5a encode (17,3) 64 KiB | 30.34 GB/s | 28.74 | **1.06×** |
-| S5b encode (20,8) 64 KiB | 10.40 GB/s | 10.51 | 0.99× |
-| RAID xor (10) 64 KiB | 89.48 GB/s | 86.60 | **1.03×** |
-| RAID pq (10) 64 KiB | 65.37 GB/s | 64.01 | **1.02×** |
-| Recover e=1 (10,4) 64 KiB | 64.86 GB/s | 53.11 | **1.22×** |
-| Recover e=2 (10,4) 64 KiB | 45.10 GB/s | 35.92 | **1.26×** |
+| encode (4,2) 4 KiB | 86.2 GB/s | 65.1 | **1.29×** |
+| encode (10,4) 1500 B | 39.2 GB/s | 26.6 | **1.52×** |
+| encode (10,4) 64 KiB | 30.6 GB/s | 21.3 | **1.43×** |
+| encode (10,4) 1 MiB | 21.2 GB/s | 14.1 | **1.50×** |
+| encode (17,3) 64 KiB | 33.8 GB/s | 31.2 | **1.06×** |
+| encode (20,8) 64 KiB | 14.7 GB/s | 12.0 | **1.17×** |
+| encode (10,4) 32 B | 12.0 GB/s | 17.9 | 0.70× |
+| update (10,4) 64 KiB † | 14.6 GB/s | 14.9 | 1.00× |
+| rebuild 1 of (10,4) 64 KiB | 65.4 GB/s | 63.5 | 1.00× |
+| rebuild 2 of (10,4) 64 KiB | 53.0 GB/s | 47.7 | 1.01× |
+| RAID xor (10) 64 KiB † | 91.8 GB/s | 95.7 | 0.94× |
+| RAID pq (10) 64 KiB † | 65.9 GB/s | 70.5 | 1.00× |
+| RAID xor_check (10) 64 KiB | 79.9 GB/s | 61.7 | **1.30×** |
+| RAID pq_check (10) 64 KiB | 55.2 GB/s | 28.1 | **1.94×** |
+| recovery plan (10,4), 2 lost | 167 ns | 1,562 ns | **9.4×** |
 
-Multi-stripe: **130 GB/s** aggregate across 24 threads (wall basis). Read the
-caveats with the numbers: the recovery rows give ISA-L the advantage, amortizing
-its matrix work *outside* the timed loop while ours stays *inside*; and ISA-L's
-own harness swings 33→11 GB/s across invocations on a single cell, which is why
-every number here is best-of-N interleaved rather than a single run.
+ISA-L's buffers are 64-byte aligned throughout. Ours are 16-byte aligned, which
+is what a `Vec<u8>` gives you, except in the † rows, where both are 64 (best of
+15). Alignment matters there: on `Vec` buffers update runs at 0.83×, xor at
+0.90× and pq at 0.89× of aligned ISA-L. At 32 bytes the cost is argument
+validation, which ISA-L leaves to the caller.
+
+Multi-stripe: **130 GB/s** aggregate across 24 threads (wall basis, measured
+2026-08-28, not re-run).
 
 [`corpus/LEDGER.md`](corpus/LEDGER.md) records what every milestone measured —
 including the bricks reverted for being flat or slower, with the reason.
@@ -95,7 +115,7 @@ against golden vectors generated from real ISA-L v2.32.1:
   oracle** on x86-64 (SSSE3/AVX2/AVX2-GFNI), aarch64 NEON and wasm SIMD128 —
   the last two executed in CI under qemu and wasmtime, not merely compiled.
 - **Miri** (31 tests, zero UB), **ASan fuzzing** across six targets with zero
-  open crashers, and **ten Kani proof harnesses** over the arithmetic the
+  open crashers, and **thirteen Kani proof harnesses** over the arithmetic the
   `// SAFETY:` comments assert.
 - **End-to-end on a real vault:** a 730 MB Deputy snapshot sharded 4+2, two
   *data* shards deleted to force both parity shards through decode, restored to

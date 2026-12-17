@@ -53,9 +53,7 @@ impl Matrix {
             return Err(MatrixError::VandermondeUnsafe { k, p });
         }
         let mut data = vec![0u8; m * k];
-        for i in 0..k {
-            data[k * i + i] = 1;
-        }
+        data.iter_mut().step_by(k + 1).take(k).for_each(|d| *d = 1);
         let mut row_gen: u8 = 1;
         for i in k..m {
             let mut coeff: u8 = 1;
@@ -80,14 +78,10 @@ impl Matrix {
         check_dims(k, p)?;
         let m = k + p;
         let mut data = vec![0u8; m * k];
-        for i in 0..k {
-            data[k * i + i] = 1;
-        }
-        for i in k..m {
-            for j in 0..k {
-                // i >= k > j, so i ^ j is never zero and inv() never sees 0.
-                data[k * i + j] = gf::inv((i ^ j) as u8);
-            }
+        data.iter_mut().step_by(k + 1).take(k).for_each(|d| *d = 1);
+        for (row, i) in data[k * k..].chunks_exact_mut(k).zip(k..) {
+            // i >= k > j, so i ^ j is never zero.
+            gf::cauchy_row(row, i as u8);
         }
         Ok(Self {
             rows: m,
@@ -206,6 +200,26 @@ impl Matrix {
         })
     }
 
+    /// Row `r` as a slice.
+    pub(crate) fn row(&self, r: usize) -> &[u8] {
+        &self.data[self.cols * r..self.cols * (r + 1)]
+    }
+
+    /// True when the top `cols x cols` block is the identity: source shards
+    /// pass through unchanged, as every construction in this module produces.
+    pub(crate) fn is_systematic(&self) -> bool {
+        // Ones on the diagonal, and a block total that leaves no room for any
+        // other non-zero entry.
+        let k = self.cols;
+        self.rows >= k
+            && self.data.iter().step_by(k + 1).take(k).all(|&v| v == 1)
+            // Wrapping so it vectorizes; 256 * 256 * 255 is far below 2^32.
+            && self.data[..k * k]
+                .iter()
+                .fold(0u32, |t, &v| t.wrapping_add(u32::from(v)))
+                == k as u32
+    }
+
     /// True if this is the identity matrix.
     pub fn is_identity(&self) -> bool {
         self.rows == self.cols
@@ -233,6 +247,8 @@ pub fn invert_gauss_jordan(a: &mut [u8], out: &mut [u8], n: usize) -> Result<(),
     for i in 0..n {
         out[n * i + i] = 1;
     }
+    let mut scratch = vec![0u8; 2 * n];
+    let (pivot_a, pivot_out) = scratch.split_at_mut(n);
 
     for i in 0..n {
         if a[n * i + i] == 0 {
@@ -253,24 +269,28 @@ pub fn invert_gauss_jordan(a: &mut [u8], out: &mut [u8], n: usize) -> Result<(),
             }
         }
 
+        // Columns left of the pivot are already zero in row `i` of `a`, so
+        // only `i..` can change anything there. A decode matrix is mostly
+        // identity rows, whose pivot needs no scaling.
         let scale = gf::inv(a[n * i + i]);
-        for c in 0..n {
-            a[n * i + c] = gf::mul(a[n * i + c], scale);
-            out[n * i + c] = gf::mul(out[n * i + c], scale);
+        if scale != 1 {
+            for c in &mut a[n * i + i..n * (i + 1)] {
+                *c = gf::mul(*c, scale);
+            }
+            for c in &mut out[n * i..n * (i + 1)] {
+                *c = gf::mul(*c, scale);
+            }
         }
+        pivot_a[i..].copy_from_slice(&a[n * i + i..n * (i + 1)]);
+        pivot_out.copy_from_slice(&out[n * i..n * (i + 1)]);
 
         for j in 0..n {
-            if j == i {
-                continue;
-            }
             let f = a[n * j + i];
-            if f == 0 {
+            if j == i || f == 0 {
                 continue;
             }
-            for c in 0..n {
-                out[n * j + c] ^= gf::mul(f, out[n * i + c]);
-                a[n * j + c] ^= gf::mul(f, a[n * i + c]);
-            }
+            gf::add_scaled(&mut a[n * j + i..n * (j + 1)], &pivot_a[i..], f);
+            gf::add_scaled(&mut out[n * j..n * (j + 1)], pivot_out, f);
         }
     }
     Ok(())

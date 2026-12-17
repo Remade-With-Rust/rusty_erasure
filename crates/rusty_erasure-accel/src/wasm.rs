@@ -13,9 +13,10 @@ pub(crate) mod imp {
     use core::arch::wasm32::*;
     use core::sync::atomic::Ordering;
 
-    use rusty_erasure_core::tables::{TABLE_BYTES, table_mul};
+    use rusty_erasure_core::tables::{TABLE_BYTES, nibble_table, table_mul};
 
     use crate::ACCEL_CENSUS_BYTES;
+    use crate::shape::{Shape, shape};
     use crate::tail::encode_tail_nibble;
 
     fn check_encode(gftbls: &[u8], data: &[&[u8]], out: &[&mut [u8]]) -> usize {
@@ -95,7 +96,9 @@ pub(crate) mod imp {
             }
             i += 32;
         }
-        if i + 16 <= len {
+        while i < len && len >= 16 {
+            // The last step may overlap the previous one: encode overwrites.
+            i = i.min(len - 16);
             let mut acc = [u8x16_splat(0); R];
             for (j, src) in data.iter().enumerate() {
                 // SAFETY: i + 16 <= len == src.len() (asserted by the wrapper).
@@ -128,6 +131,15 @@ pub(crate) mod imp {
 
     pub(crate) fn encode_simd128(gftbls: &[u8], data: &[&[u8]], out: &mut [&mut [u8]]) {
         let k = data.len();
+        // The RAID wrappers validate lengths and count the bytes themselves.
+        match shape(gftbls, k, out.len(), nibble_table) {
+            Shape::Xor => return raid_xor_simd128(data, out[0]),
+            Shape::Pq => {
+                let (p, q) = out.split_at_mut(1);
+                return raid_pq_simd128(data, p[0], q[0]);
+            }
+            Shape::Coded => {}
+        }
         check_encode(gftbls, data, out);
         let mut row = 0usize;
         while row < out.len() {
@@ -188,16 +200,34 @@ pub(crate) mod imp {
         let mut i = 0usize;
         // SAFETY: simd128 statically enabled; i + 32 <= n bounds every access.
         unsafe {
-            while i + 32 <= n {
-                let mut a0 = v128_load(sources[0].as_ptr().add(i) as *const v128);
-                let mut a1 = v128_load(sources[0].as_ptr().add(i + 16) as *const v128);
-                for s in &sources[1..] {
-                    a0 = v128_xor(a0, v128_load(s.as_ptr().add(i) as *const v128));
-                    a1 = v128_xor(a1, v128_load(s.as_ptr().add(i + 16) as *const v128));
+            // Eight streams per block: one source-pointer load and one loop
+            // test serve 128 bytes instead of 32.
+            while i + 128 <= n {
+                let p0 = sources[0].as_ptr().add(i);
+                let mut a = [v128_load(p0 as *const v128); 8];
+                for (c, a) in a.iter_mut().enumerate().skip(1) {
+                    *a = v128_load(p0.add(c * 16) as *const v128);
                 }
-                v128_store(parity.as_mut_ptr().add(i) as *mut v128, a0);
-                v128_store(parity.as_mut_ptr().add(i + 16) as *mut v128, a1);
-                i += 32;
+                for s in &sources[1..] {
+                    let sp = s.as_ptr().add(i);
+                    for (c, a) in a.iter_mut().enumerate() {
+                        *a = v128_xor(*a, v128_load(sp.add(c * 16) as *const v128));
+                    }
+                }
+                for (c, &a) in a.iter().enumerate() {
+                    v128_store(parity.as_mut_ptr().add(i + c * 16) as *mut v128, a);
+                }
+                i += 128;
+            }
+            while i < n && n >= 16 {
+                // The last step may overlap: XOR generation overwrites.
+                i = i.min(n - 16);
+                let mut a = v128_load(sources[0].as_ptr().add(i) as *const v128);
+                for s in &sources[1..] {
+                    a = v128_xor(a, v128_load(s.as_ptr().add(i) as *const v128));
+                }
+                v128_store(parity.as_mut_ptr().add(i) as *mut v128, a);
+                i += 16;
             }
         }
         for x in i..n {
@@ -251,7 +281,9 @@ pub(crate) mod imp {
                 }
                 i += 64;
             }
-            while i + 16 <= n {
+            while i < n && n >= 16 {
+                // The last step may overlap: P+Q generation overwrites.
+                i = i.min(n - 16);
                 let s_last = v128_load(sources[last].as_ptr().add(i) as *const v128);
                 let mut pw = s_last;
                 let mut qw = s_last;
@@ -353,6 +385,19 @@ pub fn raid_kernels() -> Option<crate::RaidKernels> {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
         Some((imp::raid_xor_simd128, imp::raid_pq_simd128))
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    None
+}
+
+/// The RAID checkers for this set, built on its generators.
+pub fn raid_check_kernels() -> Option<crate::RaidCheckKernels> {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        Some((
+            |v| crate::check::xor_check_tiled(v, imp::raid_xor_simd128),
+            |s, p, q| crate::check::pq_check_tiled(s, p, q, imp::raid_pq_simd128),
+        ))
     }
     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     None

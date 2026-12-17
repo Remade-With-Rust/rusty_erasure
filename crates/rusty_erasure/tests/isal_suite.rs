@@ -337,3 +337,48 @@ fn inverse_random_matrices() {
         "only {inverted}/{rounds} inverted — probe broken?"
     );
 }
+
+/// Buffers longer than `len` must give the same bytes as exact ones in every
+/// function that takes them, and must not be touched past `len`. Degenerate
+/// shapes return instead of reaching a kernel assertion.
+#[test]
+fn over_length_buffers_match_exact_ones() {
+    use rusty_erasure::isal::*;
+    const EXTRA: usize = 9;
+    let (k, rows) = (5usize, 3usize);
+    let mut a = vec![0u8; (k + rows) * k];
+    gf_gen_cauchy1_matrix(&mut a, k + rows, k).expect("matrix");
+    let mut g = vec![0u8; k * rows * 32];
+    ec_init_tables(k, rows, &a[k * k..], &mut g).expect("tables");
+    for len in [0usize, 1, 15, 16, 31, 32, 33, 64, 100, 1000] {
+        let long: Vec<Vec<u8>> = (0..k)
+            .map(|j| {
+                (0..len + EXTRA)
+                    .map(|i| (i * 7 + j * 31 + 1) as u8)
+                    .collect()
+            })
+            .collect();
+        let lr: Vec<&[u8]> = long.iter().map(|d| &d[..]).collect();
+        let er: Vec<&[u8]> = long.iter().map(|d| &d[..len]).collect();
+        let run = |pad: usize, d: &[&[u8]]| {
+            let mut o = vec![vec![0x5Au8; len + pad]; rows];
+            let mut r: Vec<&mut [u8]> = o.iter_mut().map(|x| &mut x[..]).collect();
+            ec_encode_data(len, k, rows, &g, d, &mut r).expect("encode");
+            ec_encode_data_update(len, k, rows, 2, &g, d[1], &mut r).expect("update");
+            gf_vect_mad(len, k, 1, &g, d[0], r[0]).expect("mad");
+            gf_vect_dot_prod(len, k, &g, d, r[1]).expect("dot");
+            if len % 32 == 0 {
+                gf_vect_mul(len, &g, d[3], r[2]).expect("mul");
+            }
+            o
+        };
+        let (exact, padded) = (run(0, &er), run(EXTRA, &lr));
+        for (e, p) in exact.iter().zip(&padded) {
+            assert_eq!(&p[..len], &e[..], "len={len}");
+            assert!(p[len..].iter().all(|&b| b == 0x5A), "wrote past len={len}");
+        }
+    }
+    let d = [0u8; 8];
+    assert!(ec_encode_data(8, 1, 0, &g, &[&d], &mut []).is_ok());
+    assert!(ec_encode_data_update(8, 1, 0, 0, &g, &d, &mut []).is_ok());
+}
