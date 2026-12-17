@@ -131,11 +131,6 @@ fn check_encode(gftbls: &[u8], data: &[&[u8]], out: &[&mut [u8]], table_bytes: u
     len
 }
 
-/// Scalar tail for the nibble kernels — the arch-shared implementation
-/// (`tail.rs`), so every architecture finishes its tail with the same code.
-#[cfg(target_arch = "x86_64")]
-use crate::tail::encode_tail_nibble as encode_tail;
-
 /// The AVX2 RAID kernels (xor / P+Q fold), or `None` off-x86 / without AVX2.
 /// Byte-identical to `rusty_erasure_core::raid` (oracle-tested); the facade's
 /// `raid` module dispatches through this.
@@ -196,122 +191,126 @@ pub(crate) mod imp {
 
     // ---------------- AVX2 ----------------
 
-    /// Encode a group of `R` rows fused: one walk of the sources feeds `R`
-    /// accumulator registers. 32 bytes per step, scalar tail.
+    /// One fused nibble encode step: `C` 32-byte chunks at offset `at`, each
+    /// (row, source) table pair loaded once and shared by all `C` chunks. The
+    /// first source writes the accumulators; the rest XOR in.
+    ///
+    /// # Safety
+    /// AVX2 enabled in the caller (this is inlined into it); `tp` is valid
+    /// for `R * data.len()` tables with rows `data.len()` apart; `data` is not
+    /// empty; every source and every `ops[r]` is valid for `at + 32 * C` bytes.
+    #[inline(always)]
+    #[allow(clippy::needless_range_loop)] // `r`/`c` index parallel arrays
+    unsafe fn avx2_step<const R: usize, const C: usize>(
+        tp: *const u8,
+        data: &[&[u8]],
+        ops: &[*mut u8; R],
+        at: usize,
+    ) {
+        // Cannot wrap: the wrapper asserted `R * k * 32 <= gftbls.len()`.
+        let row_stride = data.len().wrapping_mul(TABLE_BYTES);
+        // SAFETY: bounds are this function's contract; see above.
+        unsafe {
+            let mask = _mm256_set1_epi8(0x0f);
+            let mut acc = [[_mm256_setzero_si256(); C]; R];
+            let mut t = tp;
+            let mut first = true;
+            for src in data {
+                let sp = src.as_ptr().add(at);
+                let mut lo = [_mm256_setzero_si256(); C];
+                let mut hi = [_mm256_setzero_si256(); C];
+                for c in 0..C {
+                    let s = _mm256_loadu_si256(sp.add(32 * c) as *const __m256i);
+                    lo[c] = _mm256_and_si256(s, mask);
+                    hi[c] = _mm256_and_si256(_mm256_srli_epi64::<4>(s), mask);
+                }
+                for r in 0..R {
+                    let m = t.add(row_stride.wrapping_mul(r));
+                    let tlo = _mm256_broadcastsi128_si256(_mm_loadu_si128(m as *const __m128i));
+                    let thi =
+                        _mm256_broadcastsi128_si256(_mm_loadu_si128(m.add(16) as *const __m128i));
+                    for c in 0..C {
+                        let p = _mm256_xor_si256(
+                            _mm256_shuffle_epi8(tlo, lo[c]),
+                            _mm256_shuffle_epi8(thi, hi[c]),
+                        );
+                        acc[r][c] = if first {
+                            p
+                        } else {
+                            _mm256_xor_si256(acc[r][c], p)
+                        };
+                    }
+                }
+                first = false;
+                t = t.add(TABLE_BYTES);
+            }
+            for r in 0..R {
+                for c in 0..C {
+                    _mm256_storeu_si256(ops[r].add(at + 32 * c) as *mut __m256i, acc[r][c]);
+                }
+            }
+        }
+    }
+
+    /// Encode a group of `R` rows fused: double chunks, single chunks, then a
+    /// tail that re-encodes the last 32 bytes as one whole vector (encode
+    /// overwrites), or overlapped partial loads for shards under 32 bytes.
     ///
     /// # Safety
     /// Caller guarantees AVX2 is available, `out.len() == R`, every slice in
-    /// `data`/`out` has the same length, and `gftbls` holds `R * k` tables.
+    /// `data`/`out` has the same length, `data` is not empty, and `gftbls`
+    /// holds `R * k` tables.
     #[target_feature(enable = "avx2")]
     // The `for r in 0..R` shape is deliberate throughout these kernels: `r`
-    // addresses the table block (`(r*k + j) * TABLE_BYTES`) as well as the
-    // accumulator, and the multi-chunk loops index several parallel arrays by
-    // it. Rewriting proven-hot, interleave-measured loops to satisfy a style
-    // lint would require re-measuring every cell for no instruction saved.
+    // addresses the table block as well as the accumulator, and the
+    // multi-chunk loops index several parallel arrays by it.
     #[allow(clippy::needless_range_loop)]
     unsafe fn encode_group_avx2<const R: usize>(
         gftbls: &[u8],
         data: &[&[u8]],
         out: &mut [&mut [u8]],
     ) {
-        let k = data.len();
         let len = out[0].len();
-        let mask = _mm256_set1_epi8(0x0f);
+        let ops: [*mut u8; R] = core::array::from_fn(|r| out[r].as_mut_ptr());
+        let tp = gftbls.as_ptr();
         let mut i = 0usize;
-        // Double-chunk main loop: each (row, source) table load serves BOTH
-        // 32-byte chunks — table traffic per byte halved (the deploy of the
-        // GFNI double-chunk brick to the nibble sets).
-        while i + 64 <= len {
-            let mut acc0 = [_mm256_setzero_si256(); R];
-            let mut acc1 = [_mm256_setzero_si256(); R];
-            for (j, src) in data.iter().enumerate() {
-                // SAFETY: i + 64 <= len == src.len() (asserted by the wrapper).
-                let (s0, s1) = unsafe {
-                    (
-                        _mm256_loadu_si256(src.as_ptr().add(i) as *const __m256i),
-                        _mm256_loadu_si256(src.as_ptr().add(i + 32) as *const __m256i),
-                    )
-                };
-                let lo0 = _mm256_and_si256(s0, mask);
-                let hi0 = _mm256_and_si256(_mm256_srli_epi64::<4>(s0), mask);
-                let lo1 = _mm256_and_si256(s1, mask);
-                let hi1 = _mm256_and_si256(_mm256_srli_epi64::<4>(s1), mask);
-                for r in 0..R {
-                    // SAFETY: (r*k + j + 1) * 32 <= gftbls.len() (asserted).
-                    let t = unsafe { gftbls.as_ptr().add((r * k + j) * TABLE_BYTES) };
-                    // SAFETY: `t` is in bounds by the assertion above and the
-                    // whole 32-byte table [t, t+32) lies inside `gftbls`.
-                    let (tlo, thi) = unsafe {
-                        (
-                            _mm256_broadcastsi128_si256(_mm_loadu_si128(t as *const __m128i)),
-                            _mm256_broadcastsi128_si256(_mm_loadu_si128(
-                                t.add(16) as *const __m128i
-                            )),
-                        )
-                    };
-                    acc0[r] = _mm256_xor_si256(
-                        acc0[r],
-                        _mm256_xor_si256(
-                            _mm256_shuffle_epi8(tlo, lo0),
-                            _mm256_shuffle_epi8(thi, hi0),
-                        ),
-                    );
-                    acc1[r] = _mm256_xor_si256(
-                        acc1[r],
-                        _mm256_xor_si256(
-                            _mm256_shuffle_epi8(tlo, lo1),
-                            _mm256_shuffle_epi8(thi, hi1),
-                        ),
-                    );
-                }
+        // SAFETY: every step stays at or below `len`, which the wrapper
+        // asserted equals every slice's length; tables asserted likewise.
+        unsafe {
+            while i + 64 <= len {
+                avx2_step::<R, 2>(tp, data, &ops, i);
+                i += 64;
             }
+            if i + 32 <= len {
+                avx2_step::<R, 1>(tp, data, &ops, i);
+                i += 32;
+            }
+            if i >= len {
+                return;
+            }
+            if len >= 32 {
+                return avx2_step::<R, 1>(tp, data, &ops, len - 32);
+            }
+            let mask = _mm256_set1_epi8(0x0f);
             for r in 0..R {
-                // SAFETY: i + 64 <= len == out[r].len() (asserted).
-                unsafe {
-                    _mm256_storeu_si256(out[r].as_mut_ptr().add(i) as *mut __m256i, acc0[r]);
-                    _mm256_storeu_si256(out[r].as_mut_ptr().add(i + 32) as *mut __m256i, acc1[r]);
-                }
-            }
-            i += 64;
-        }
-        if i + 32 <= len {
-            let mut acc = [_mm256_setzero_si256(); R];
-            for (j, src) in data.iter().enumerate() {
-                // SAFETY: i + 32 <= len == src.len() (asserted by the wrapper).
-                let s = unsafe { _mm256_loadu_si256(src.as_ptr().add(i) as *const __m256i) };
-                let lo = _mm256_and_si256(s, mask);
-                let hi = _mm256_and_si256(_mm256_srli_epi64::<4>(s), mask);
-                for r in 0..R {
-                    // SAFETY: (r*k + j + 1) * 32 <= gftbls.len() (asserted).
-                    let t = unsafe { gftbls.as_ptr().add((r * k + j) * TABLE_BYTES) };
-                    // SAFETY: `t` is in bounds by the assertion above and the
-                    // whole 32-byte table [t, t+32) lies inside `gftbls`.
-                    let (tlo, thi) = unsafe {
-                        (
-                            _mm256_broadcastsi128_si256(_mm_loadu_si128(t as *const __m128i)),
-                            _mm256_broadcastsi128_si256(_mm_loadu_si128(
-                                t.add(16) as *const __m128i
-                            )),
-                        )
-                    };
-                    acc[r] = _mm256_xor_si256(
-                        acc[r],
-                        _mm256_xor_si256(
-                            _mm256_shuffle_epi8(tlo, lo),
-                            _mm256_shuffle_epi8(thi, hi),
-                        ),
+                let mut t = tp.add(r.wrapping_mul(data.len()).wrapping_mul(TABLE_BYTES));
+                let mut acc = _mm256_setzero_si256();
+                for src in data {
+                    let s = gather(src.as_ptr(), len);
+                    let lo = _mm256_shuffle_epi8(
+                        _mm256_broadcastsi128_si256(_mm_loadu_si128(t as *const __m128i)),
+                        _mm256_and_si256(s, mask),
                     );
+                    let hi = _mm256_shuffle_epi8(
+                        _mm256_broadcastsi128_si256(_mm_loadu_si128(t.add(16) as *const __m128i)),
+                        _mm256_and_si256(_mm256_srli_epi64::<4>(s), mask),
+                    );
+                    acc = _mm256_xor_si256(acc, _mm256_xor_si256(lo, hi));
+                    t = t.add(TABLE_BYTES);
                 }
+                scatter(ops[r], len, acc);
             }
-            for r in 0..R {
-                // SAFETY: i + 32 <= len == out[r].len() (asserted).
-                unsafe {
-                    _mm256_storeu_si256(out[r].as_mut_ptr().add(i) as *mut __m256i, acc[r]);
-                }
-            }
-            i += 32;
         }
-        encode_tail(gftbls, data, out, i);
     }
 
     /// Safe wrapper: groups rows by 4 and dispatches the monomorphized fused
@@ -320,7 +319,12 @@ pub(crate) mod imp {
     /// and `check_encode` has re-validated every slice length.
     pub(crate) fn encode_avx2(gftbls: &[u8], data: &[&[u8]], out: &mut [&mut [u8]]) {
         let k = data.len();
-        check_encode(gftbls, data, out, TABLE_BYTES);
+        let len = check_encode(gftbls, data, out, TABLE_BYTES);
+        if k == 0 || len == 0 {
+            // An empty sum is zero; the steps require a first source.
+            out.iter_mut().for_each(|o| o.fill(0));
+            return;
+        }
         let mut row = 0usize;
         while row < out.len() {
             let g = (out.len() - row).min(4);
@@ -388,103 +392,135 @@ pub(crate) mod imp {
 
     // ---------------- SSSE3 ----------------
 
+    /// One fused nibble encode step: `C` 16-byte chunks at offset `at`, each
+    /// (row, source) table pair loaded once and shared by all `C` chunks. The
+    /// first source writes the accumulators; the rest XOR in.
+    ///
     /// # Safety
-    /// Caller guarantees SSSE3, `out.len() == R`, equal slice lengths, and
-    /// `R * k` tables in `gftbls`.
+    /// SSSE3 enabled in the caller (this is inlined into it); `tp` is valid
+    /// for `R * data.len()` tables with rows `data.len()` apart; `data` is not
+    /// empty; every source and every `ops[r]` is valid for `at + 16 * C` bytes.
+    #[inline(always)]
+    #[allow(clippy::needless_range_loop)] // `r`/`c` index parallel arrays
+    unsafe fn ssse3_step<const R: usize, const C: usize>(
+        tp: *const u8,
+        data: &[&[u8]],
+        ops: &[*mut u8; R],
+        at: usize,
+    ) {
+        // Cannot wrap: the wrapper asserted `R * k * 32 <= gftbls.len()`.
+        let row_stride = data.len().wrapping_mul(TABLE_BYTES);
+        // SAFETY: bounds are this function's contract; see above.
+        unsafe {
+            let mask = _mm_set1_epi8(0x0f);
+            let mut acc = [[_mm_setzero_si128(); C]; R];
+            let mut t = tp;
+            let mut first = true;
+            for src in data {
+                let sp = src.as_ptr().add(at);
+                let mut lo = [_mm_setzero_si128(); C];
+                let mut hi = [_mm_setzero_si128(); C];
+                for c in 0..C {
+                    let s = _mm_loadu_si128(sp.add(16 * c) as *const __m128i);
+                    lo[c] = _mm_and_si128(s, mask);
+                    hi[c] = _mm_and_si128(_mm_srli_epi64::<4>(s), mask);
+                }
+                for r in 0..R {
+                    let m = t.add(row_stride.wrapping_mul(r));
+                    let tlo = _mm_loadu_si128(m as *const __m128i);
+                    let thi = _mm_loadu_si128(m.add(16) as *const __m128i);
+                    for c in 0..C {
+                        let p = _mm_xor_si128(
+                            _mm_shuffle_epi8(tlo, lo[c]),
+                            _mm_shuffle_epi8(thi, hi[c]),
+                        );
+                        acc[r][c] = if first {
+                            p
+                        } else {
+                            _mm_xor_si128(acc[r][c], p)
+                        };
+                    }
+                }
+                first = false;
+                t = t.add(TABLE_BYTES);
+            }
+            for r in 0..R {
+                for c in 0..C {
+                    _mm_storeu_si128(ops[r].add(at + 16 * c) as *mut __m128i, acc[r][c]);
+                }
+            }
+        }
+    }
+
+    /// Encode a group of `R` rows fused: double chunks, single chunks, then a
+    /// tail that re-encodes the last 16 bytes as one whole vector (encode
+    /// overwrites), or overlapped partial loads for shards under 16 bytes.
+    ///
+    /// # Safety
+    /// Caller guarantees SSSE3 is available, `out.len() == R`, every slice in
+    /// `data`/`out` has the same length, `data` is not empty, and `gftbls`
+    /// holds `R * k` tables.
     #[target_feature(enable = "ssse3")]
-    #[allow(clippy::needless_range_loop)] // see encode_group_avx2
+    // The `for r in 0..R` shape is deliberate throughout these kernels: `r`
+    // addresses the table block as well as the accumulator, and the
+    // multi-chunk loops index several parallel arrays by it.
+    #[allow(clippy::needless_range_loop)]
     unsafe fn encode_group_ssse3<const R: usize>(
         gftbls: &[u8],
         data: &[&[u8]],
         out: &mut [&mut [u8]],
     ) {
-        let k = data.len();
         let len = out[0].len();
-        let mask = _mm_set1_epi8(0x0f);
+        let ops: [*mut u8; R] = core::array::from_fn(|r| out[r].as_mut_ptr());
+        let tp = gftbls.as_ptr();
         let mut i = 0usize;
-        // Double-chunk main loop: each (row, source) table load serves BOTH
-        // 16-byte chunks (the GFNI double-chunk brick; 15 xmm live, fits).
-        while i + 32 <= len {
-            let mut acc0 = [_mm_setzero_si128(); R];
-            let mut acc1 = [_mm_setzero_si128(); R];
-            for (j, src) in data.iter().enumerate() {
-                // SAFETY: i + 32 <= len == src.len() (asserted by the wrapper).
-                let (s0, s1) = unsafe {
-                    (
-                        _mm_loadu_si128(src.as_ptr().add(i) as *const __m128i),
-                        _mm_loadu_si128(src.as_ptr().add(i + 16) as *const __m128i),
-                    )
-                };
-                let lo0 = _mm_and_si128(s0, mask);
-                let hi0 = _mm_and_si128(_mm_srli_epi64::<4>(s0), mask);
-                let lo1 = _mm_and_si128(s1, mask);
-                let hi1 = _mm_and_si128(_mm_srli_epi64::<4>(s1), mask);
-                for r in 0..R {
-                    // SAFETY: (r*k + j + 1) * 32 <= gftbls.len() (asserted).
-                    let t = unsafe { gftbls.as_ptr().add((r * k + j) * TABLE_BYTES) };
-                    // SAFETY: `t` is in bounds by the assertion above and the
-                    // whole 32-byte table [t, t+32) lies inside `gftbls`.
-                    let (tlo, thi) = unsafe {
-                        (
-                            _mm_loadu_si128(t as *const __m128i),
-                            _mm_loadu_si128(t.add(16) as *const __m128i),
-                        )
-                    };
-                    acc0[r] = _mm_xor_si128(
-                        acc0[r],
-                        _mm_xor_si128(_mm_shuffle_epi8(tlo, lo0), _mm_shuffle_epi8(thi, hi0)),
-                    );
-                    acc1[r] = _mm_xor_si128(
-                        acc1[r],
-                        _mm_xor_si128(_mm_shuffle_epi8(tlo, lo1), _mm_shuffle_epi8(thi, hi1)),
-                    );
-                }
+        // SAFETY: every step stays at or below `len`, which the wrapper
+        // asserted equals every slice's length; tables asserted likewise.
+        unsafe {
+            while i + 32 <= len {
+                ssse3_step::<R, 2>(tp, data, &ops, i);
+                i += 32;
             }
+            if i + 16 <= len {
+                ssse3_step::<R, 1>(tp, data, &ops, i);
+                i += 16;
+            }
+            if i >= len {
+                return;
+            }
+            if len >= 16 {
+                return ssse3_step::<R, 1>(tp, data, &ops, len - 16);
+            }
+            let mask = _mm_set1_epi8(0x0f);
             for r in 0..R {
-                // SAFETY: i + 32 <= len == out[r].len() (asserted).
-                unsafe {
-                    _mm_storeu_si128(out[r].as_mut_ptr().add(i) as *mut __m128i, acc0[r]);
-                    _mm_storeu_si128(out[r].as_mut_ptr().add(i + 16) as *mut __m128i, acc1[r]);
-                }
-            }
-            i += 32;
-        }
-        if i + 16 <= len {
-            let mut acc = [_mm_setzero_si128(); R];
-            for (j, src) in data.iter().enumerate() {
-                // SAFETY: i + 16 <= len == src.len() (asserted by the wrapper).
-                let s = unsafe { _mm_loadu_si128(src.as_ptr().add(i) as *const __m128i) };
-                let lo = _mm_and_si128(s, mask);
-                let hi = _mm_and_si128(_mm_srli_epi64::<4>(s), mask);
-                for r in 0..R {
-                    // SAFETY: (r*k + j + 1) * 32 <= gftbls.len() (asserted).
-                    let t = unsafe { gftbls.as_ptr().add((r * k + j) * TABLE_BYTES) };
-                    // SAFETY: `t` is in bounds by the assertion above and the
-                    // whole 32-byte table [t, t+32) lies inside `gftbls`.
-                    let (tlo, thi) = unsafe {
-                        (
-                            _mm_loadu_si128(t as *const __m128i),
-                            _mm_loadu_si128(t.add(16) as *const __m128i),
-                        )
-                    };
-                    acc[r] = _mm_xor_si128(
-                        acc[r],
-                        _mm_xor_si128(_mm_shuffle_epi8(tlo, lo), _mm_shuffle_epi8(thi, hi)),
+                let mut t = tp.add(r.wrapping_mul(data.len()).wrapping_mul(TABLE_BYTES));
+                let mut acc = _mm_setzero_si128();
+                for src in data {
+                    let s = gather16(src.as_ptr(), len);
+                    let lo = _mm_shuffle_epi8(
+                        _mm_loadu_si128(t as *const __m128i),
+                        _mm_and_si128(s, mask),
                     );
+                    let hi = _mm_shuffle_epi8(
+                        _mm_loadu_si128(t.add(16) as *const __m128i),
+                        _mm_and_si128(_mm_srli_epi64::<4>(s), mask),
+                    );
+                    acc = _mm_xor_si128(acc, _mm_xor_si128(lo, hi));
+                    t = t.add(TABLE_BYTES);
                 }
+                scatter16(ops[r], len, acc);
             }
-            for r in 0..R {
-                // SAFETY: i + 16 <= len == out[r].len() (asserted).
-                unsafe { _mm_storeu_si128(out[r].as_mut_ptr().add(i) as *mut __m128i, acc[r]) };
-            }
-            i += 16;
         }
-        encode_tail(gftbls, data, out, i);
     }
 
     pub(crate) fn encode_ssse3(gftbls: &[u8], data: &[&[u8]], out: &mut [&mut [u8]]) {
         let k = data.len();
-        check_encode(gftbls, data, out, TABLE_BYTES);
+        let len = check_encode(gftbls, data, out, TABLE_BYTES);
+        if k == 0 || len == 0 {
+            // An empty sum is zero; the steps require a first source.
+            out.iter_mut().for_each(|o| o.fill(0));
+            return;
+        }
         let mut row = 0usize;
         while row < out.len() {
             let g = (out.len() - row).min(4);
@@ -568,50 +604,46 @@ pub(crate) mod imp {
         )
     }
 
-    /// Load `n` (1..32) bytes so that [`scatter`] with the same `n` puts every
-    /// byte back where it came from: two overlapping halves of the largest
-    /// power-of-two width that fits. Lane order is scrambled, which is
-    /// harmless because every kernel op is byte-wise.
+    /// Load `n` (1..16) bytes so that [`scatter16`] with the same `n` puts
+    /// every byte back where it came from: two overlapping halves of the
+    /// largest power-of-two width that fits. Lane order is scrambled, which is
+    /// harmless because every kernel op is byte-wise. SSE2 only (baseline).
     ///
     /// # Safety
-    /// AVX2 enabled in the caller; `p` valid for `n` bytes; `1 <= n < 32`.
+    /// `p` valid for `n` bytes; `1 <= n < 16`.
     #[inline(always)]
-    unsafe fn gather(p: *const u8, n: usize) -> __m256i {
+    unsafe fn gather16(p: *const u8, n: usize) -> __m128i {
         // SAFETY: each branch reads [0, w) and [n - w, n) with w <= n.
         unsafe {
-            if n >= 16 {
-                _mm256_loadu2_m128i(p.add(n - 16) as *const __m128i, p as *const __m128i)
-            } else if n >= 8 {
+            if n >= 8 {
                 let lo = (p as *const i64).read_unaligned();
                 let hi = (p.add(n - 8) as *const i64).read_unaligned();
-                _mm256_castsi128_si256(_mm_set_epi64x(hi, lo))
+                _mm_set_epi64x(hi, lo)
             } else if n >= 4 {
                 let lo = (p as *const u32).read_unaligned() as u64;
                 let hi = (p.add(n - 4) as *const u32).read_unaligned() as u64;
-                _mm256_castsi128_si256(_mm_cvtsi64_si128((lo | hi << 32) as i64))
+                _mm_cvtsi64_si128((lo | hi << 32) as i64)
             } else {
                 // 1..=3 bytes: first, middle, last (some coincide).
                 let b = *p as u32 | (*p.add(n / 2) as u32) << 8 | (*p.add(n - 1) as u32) << 16;
-                _mm256_castsi128_si256(_mm_cvtsi32_si128(b as i32))
+                _mm_cvtsi32_si128(b as i32)
             }
         }
     }
 
-    /// Inverse of [`gather`]. Positions covered twice receive the same value
+    /// Inverse of [`gather16`]. Positions covered twice receive the same value
     /// twice, because both copies went through the same byte-wise operation.
     ///
     /// # Safety
-    /// As [`gather`], with `p` writable.
+    /// As [`gather16`], with `p` writable.
     #[inline(always)]
-    unsafe fn scatter(p: *mut u8, n: usize, v: __m256i) {
-        // SAFETY: the write windows are exactly gather's read windows.
+    unsafe fn scatter16(p: *mut u8, n: usize, x: __m128i) {
+        // SAFETY: the write windows are exactly gather16's read windows.
         unsafe {
-            let x = _mm256_castsi256_si128(v);
-            if n >= 16 {
-                _mm256_storeu2_m128i(p.add(n - 16) as *mut __m128i, p as *mut __m128i, v);
-            } else if n >= 8 {
+            if n >= 8 {
                 (p as *mut i64).write_unaligned(_mm_cvtsi128_si64(x));
-                (p.add(n - 8) as *mut i64).write_unaligned(_mm_extract_epi64::<1>(x));
+                (p.add(n - 8) as *mut i64)
+                    .write_unaligned(_mm_cvtsi128_si64(_mm_unpackhi_epi64(x, x)));
             } else if n >= 4 {
                 let q = _mm_cvtsi128_si64(x) as u64;
                 (p as *mut u32).write_unaligned(q as u32);
@@ -621,6 +653,38 @@ pub(crate) mod imp {
                 *p = b as u8;
                 *p.add(n / 2) = (b >> 8) as u8;
                 *p.add(n - 1) = (b >> 16) as u8;
+            }
+        }
+    }
+
+    /// [`gather16`] widened to `1 <= n < 32`.
+    ///
+    /// # Safety
+    /// AVX2 enabled in the caller; `p` valid for `n` bytes; `1 <= n < 32`.
+    #[inline(always)]
+    unsafe fn gather(p: *const u8, n: usize) -> __m256i {
+        // SAFETY: 16 <= n reads [0, 16) and [n - 16, n); below that, gather16.
+        unsafe {
+            if n >= 16 {
+                _mm256_loadu2_m128i(p.add(n - 16) as *const __m128i, p as *const __m128i)
+            } else {
+                _mm256_castsi128_si256(gather16(p, n))
+            }
+        }
+    }
+
+    /// Inverse of [`gather`].
+    ///
+    /// # Safety
+    /// As [`gather`], with `p` writable.
+    #[inline(always)]
+    unsafe fn scatter(p: *mut u8, n: usize, v: __m256i) {
+        // SAFETY: the write windows are exactly gather's read windows.
+        unsafe {
+            if n >= 16 {
+                _mm256_storeu2_m128i(p.add(n - 16) as *mut __m128i, p as *mut __m128i, v);
+            } else {
+                scatter16(p, n, _mm256_castsi256_si128(v));
             }
         }
     }
@@ -932,42 +996,66 @@ pub(crate) mod imp {
         }
     }
 
-    /// AVX2 XOR parity: single pass, two ymm streams per 64-byte chunk — the
-    /// fold shape that lost as scalar u64 code (codegen) but wins expressed
-    /// directly: N loads + N−1 xors + ONE store per chunk.
+    /// XOR `C` 32-byte chunks at offset `at` across every source.
     ///
     /// # Safety
-    /// Caller guarantees AVX2 and equal slice lengths (asserted).
+    /// AVX2 enabled in the caller; `sources` not empty; every source and `dst`
+    /// valid for `at + 32 * C` bytes.
+    #[inline(always)]
+    #[allow(clippy::needless_range_loop)] // `c` is also the byte offset
+    unsafe fn xor_step_avx2<const C: usize>(sources: &[&[u8]], dst: *mut u8, at: usize) {
+        let (first, rest) = sources.split_first().expect("asserted by the wrapper");
+        // SAFETY: bounds are this function's contract.
+        unsafe {
+            let mut a = [_mm256_setzero_si256(); C];
+            for c in 0..C {
+                a[c] = _mm256_loadu_si256(first.as_ptr().add(at + 32 * c) as *const __m256i);
+            }
+            for s in rest {
+                let p = s.as_ptr().add(at);
+                for c in 0..C {
+                    a[c] =
+                        _mm256_xor_si256(a[c], _mm256_loadu_si256(p.add(32 * c) as *const __m256i));
+                }
+            }
+            for c in 0..C {
+                _mm256_storeu_si256(dst.add(at + 32 * c) as *mut __m256i, a[c]);
+            }
+        }
+    }
+
+    /// XOR parity in one pass: 256-byte blocks, 32-byte steps, then the last
+    /// 32 bytes again as one whole vector (XOR generation overwrites), or
+    /// overlapped partial loads under 32 bytes.
+    ///
+    /// # Safety
+    /// Caller guarantees AVX2, a non-empty `sources`, and equal slice lengths.
     #[target_feature(enable = "avx2")]
     unsafe fn raid_xor_avx2_inner(sources: &[&[u8]], parity: &mut [u8]) {
         let n = parity.len();
+        let dst = parity.as_mut_ptr();
         let mut i = 0usize;
-        while i + 64 <= n {
-            // SAFETY: i + 64 <= n == every slice's len (asserted by wrapper).
-            unsafe {
-                let mut a0 = _mm256_loadu_si256(sources[0].as_ptr().add(i) as *const __m256i);
-                let mut a1 = _mm256_loadu_si256(sources[0].as_ptr().add(i + 32) as *const __m256i);
-                for s in &sources[1..] {
-                    a0 = _mm256_xor_si256(
-                        a0,
-                        _mm256_loadu_si256(s.as_ptr().add(i) as *const __m256i),
-                    );
-                    a1 = _mm256_xor_si256(
-                        a1,
-                        _mm256_loadu_si256(s.as_ptr().add(i + 32) as *const __m256i),
-                    );
-                }
-                _mm256_storeu_si256(parity.as_mut_ptr().add(i) as *mut __m256i, a0);
-                _mm256_storeu_si256(parity.as_mut_ptr().add(i + 32) as *mut __m256i, a1);
+        // SAFETY: every window ends at or below n == every slice's len.
+        unsafe {
+            while i + 256 <= n {
+                xor_step_avx2::<8>(sources, dst, i);
+                i += 256;
             }
-            i += 64;
-        }
-        for x in i..n {
-            let mut acc = 0u8;
+            while i + 32 <= n {
+                xor_step_avx2::<1>(sources, dst, i);
+                i += 32;
+            }
+            if i >= n {
+                return;
+            }
+            if n >= 32 {
+                return xor_step_avx2::<1>(sources, dst, n - 32);
+            }
+            let mut a = _mm256_setzero_si256();
             for s in sources {
-                acc ^= s[x];
+                a = _mm256_xor_si256(a, gather(s.as_ptr(), n));
             }
-            parity[x] = acc;
+            scatter(dst, n, a);
         }
     }
 
@@ -981,85 +1069,113 @@ pub(crate) mod imp {
         unsafe { raid_xor_avx2_inner(sources, parity) }
     }
 
-    /// AVX2 P+Q: 32 byte lanes per step. The ×2-in-GF(2^8) recurrence per
-    /// byte lane: `q<<1` is a byte-wise add(q,q); the 0x1d fold mask comes
-    /// from sign-compare (byte high bit ⇒ lane 0xff).
+    /// Multiply every byte lane by 2 in GF(2^8). `m` is the `AFFINE[2]` matrix
+    /// when `GFNI`, else the splatted 0x1d fold polynomial.
     ///
     /// # Safety
-    /// Caller guarantees AVX2 and equal slice lengths (asserted).
+    /// AVX2 (and GFNI when `GFNI`) enabled in the caller.
+    #[inline(always)]
+    unsafe fn mul2_avx2<const GFNI: bool>(q: __m256i, m: __m256i) -> __m256i {
+        // SAFETY: features are this function's contract.
+        unsafe {
+            if GFNI {
+                _mm256_gf2p8affine_epi64_epi8::<0>(q, m)
+            } else {
+                let fold = _mm256_and_si256(_mm256_cmpgt_epi8(_mm256_setzero_si256(), q), m);
+                _mm256_xor_si256(_mm256_add_epi8(q, q), fold)
+            }
+        }
+    }
+
+    /// P+Q for `C` 32-byte chunks at offset `at`, Horner from the last source.
+    /// The x2 recurrence is a serial chain per chunk, so `C` independent chains
+    /// hide its latency.
+    ///
+    /// # Safety
+    /// Features as [`mul2_avx2`]; `sources` not empty; every source, `p` and `q`
+    /// valid for `at + 32 * C` bytes.
+    #[inline(always)]
+    #[allow(clippy::needless_range_loop)] // `c` is also the byte offset
+    unsafe fn pq_step_avx2<const C: usize, const GFNI: bool>(
+        sources: &[&[u8]],
+        p: *mut u8,
+        q: *mut u8,
+        m: __m256i,
+        at: usize,
+    ) {
+        let (last, rest) = sources.split_last().expect("asserted by the wrapper");
+        // SAFETY: bounds are this function's contract.
+        unsafe {
+            let mut pw = [_mm256_setzero_si256(); C];
+            for c in 0..C {
+                pw[c] = _mm256_loadu_si256(last.as_ptr().add(at + 32 * c) as *const __m256i);
+            }
+            let mut qw = pw;
+            for s in rest.iter().rev() {
+                let sp = s.as_ptr().add(at);
+                for c in 0..C {
+                    let v = _mm256_loadu_si256(sp.add(32 * c) as *const __m256i);
+                    pw[c] = _mm256_xor_si256(pw[c], v);
+                    qw[c] = _mm256_xor_si256(v, mul2_avx2::<GFNI>(qw[c], m));
+                }
+            }
+            for c in 0..C {
+                _mm256_storeu_si256(p.add(at + 32 * c) as *mut __m256i, pw[c]);
+                _mm256_storeu_si256(q.add(at + 32 * c) as *mut __m256i, qw[c]);
+            }
+        }
+    }
+
+    /// The P+Q driver: quad chunks, single chunks, then the last 32 bytes again
+    /// as one whole vector, or overlapped partial loads under 32 bytes.
+    ///
+    /// # Safety
+    /// Features as [`mul2_avx2`]; `sources` not empty; equal slice lengths.
+    #[inline(always)]
+    unsafe fn pq_run_avx2<const GFNI: bool>(
+        sources: &[&[u8]],
+        p: &mut [u8],
+        q: &mut [u8],
+        m: __m256i,
+    ) {
+        let n = p.len();
+        let (pp, qp) = (p.as_mut_ptr(), q.as_mut_ptr());
+        let mut i = 0usize;
+        // SAFETY: every window ends at or below n == every slice's len.
+        unsafe {
+            while i + 128 <= n {
+                pq_step_avx2::<4, GFNI>(sources, pp, qp, m, i);
+                i += 128;
+            }
+            while i + 32 <= n {
+                pq_step_avx2::<1, GFNI>(sources, pp, qp, m, i);
+                i += 32;
+            }
+            if i >= n {
+                return;
+            }
+            if n >= 32 {
+                return pq_step_avx2::<1, GFNI>(sources, pp, qp, m, n - 32);
+            }
+            let (mut pw, mut qw) = (_mm256_setzero_si256(), _mm256_setzero_si256());
+            for s in sources.iter().rev() {
+                let v = gather(s.as_ptr(), n);
+                pw = _mm256_xor_si256(pw, v);
+                qw = _mm256_xor_si256(v, mul2_avx2::<GFNI>(qw, m));
+            }
+            scatter(pp, n, pw);
+            scatter(qp, n, qw);
+        }
+    }
+
+    /// AVX2 P+Q with the 4-op sign-mask doubling.
+    ///
+    /// # Safety
+    /// Caller guarantees AVX2, a non-empty `sources`, and equal slice lengths.
     #[target_feature(enable = "avx2")]
     unsafe fn raid_pq_avx2_inner(sources: &[&[u8]], p: &mut [u8], q: &mut [u8]) {
-        let n = p.len();
-        let last = sources.len() - 1;
-        let poly = _mm256_set1_epi8(0x1d);
-        let zero = _mm256_setzero_si256();
-        let mut i = 0usize;
-        // Quad-chunk main loop: the ×2 recurrence is a serial ~4-cycle chain
-        // per source PER CHUNK, so a single chunk is latency-bound. Four
-        // independent chains interleave to hide it (the named mechanism
-        // behind ISA-L's deeper-unrolled asm). 8 accs + 4 srcs + 2 consts =
-        // 14 ymm live.
-        while i + 128 <= n {
-            // SAFETY: i + 128 <= n == every slice's len (asserted by wrapper).
-            unsafe {
-                let lp = sources[last].as_ptr().add(i);
-                let mut pw = [
-                    _mm256_loadu_si256(lp as *const __m256i),
-                    _mm256_loadu_si256(lp.add(32) as *const __m256i),
-                    _mm256_loadu_si256(lp.add(64) as *const __m256i),
-                    _mm256_loadu_si256(lp.add(96) as *const __m256i),
-                ];
-                let mut qw = pw;
-                for j in (0..last).rev() {
-                    let sp = sources[j].as_ptr().add(i);
-                    for c in 0..4 {
-                        let s = _mm256_loadu_si256(sp.add(c * 32) as *const __m256i);
-                        pw[c] = _mm256_xor_si256(pw[c], s);
-                        let doubled = _mm256_xor_si256(
-                            _mm256_add_epi8(qw[c], qw[c]),
-                            _mm256_and_si256(_mm256_cmpgt_epi8(zero, qw[c]), poly),
-                        );
-                        qw[c] = _mm256_xor_si256(s, doubled);
-                    }
-                }
-                for c in 0..4 {
-                    _mm256_storeu_si256(p.as_mut_ptr().add(i + c * 32) as *mut __m256i, pw[c]);
-                    _mm256_storeu_si256(q.as_mut_ptr().add(i + c * 32) as *mut __m256i, qw[c]);
-                }
-            }
-            i += 128;
-        }
-        while i + 32 <= n {
-            // SAFETY: i + 32 <= n == every slice's len (asserted by wrapper).
-            unsafe {
-                let s_last = _mm256_loadu_si256(sources[last].as_ptr().add(i) as *const __m256i);
-                let mut pw = s_last;
-                let mut qw = s_last;
-                for j in (0..last).rev() {
-                    let s = _mm256_loadu_si256(sources[j].as_ptr().add(i) as *const __m256i);
-                    pw = _mm256_xor_si256(pw, s);
-                    let doubled = _mm256_xor_si256(
-                        _mm256_add_epi8(qw, qw),
-                        _mm256_and_si256(_mm256_cmpgt_epi8(zero, qw), poly),
-                    );
-                    qw = _mm256_xor_si256(s, doubled);
-                }
-                _mm256_storeu_si256(p.as_mut_ptr().add(i) as *mut __m256i, pw);
-                _mm256_storeu_si256(q.as_mut_ptr().add(i) as *mut __m256i, qw);
-            }
-            i += 32;
-        }
-        for x in i..n {
-            let mut pb = sources[last][x];
-            let mut qb = pb;
-            for j in (0..last).rev() {
-                let s = sources[j][x];
-                pb ^= s;
-                qb = s ^ ((qb << 1) ^ (if qb & 0x80 != 0 { 0x1d } else { 0 }));
-            }
-            p[x] = pb;
-            q[x] = qb;
-        }
+        // SAFETY: forwarded contract.
+        unsafe { pq_run_avx2::<false>(sources, p, q, _mm256_set1_epi8(0x1d)) }
     }
 
     pub(crate) fn raid_pq_avx2(sources: &[&[u8]], p: &mut [u8], q: &mut [u8]) {
@@ -1073,73 +1189,16 @@ pub(crate) mod imp {
         unsafe { raid_pq_avx2_inner(sources, p, q) }
     }
 
-    /// AVX2-GFNI P+Q: the ×2 fold is ONE `GF2P8AFFINEQB` against the proven
-    /// `AFFINE[2]` matrix (the same table the GFNI encode kernels are gated
-    /// on), replacing the 4-op add/cmpgt/and/xor sign-mask form — per-source
-    /// vector work drops from 6 ops to 3. Same quad-chunk chain hiding.
+    /// AVX2-GFNI P+Q: the doubling is ONE `GF2P8AFFINEQB` against the proven
+    /// `AFFINE[2]` matrix.
     ///
     /// # Safety
-    /// Caller guarantees AVX2+GFNI and equal slice lengths (asserted).
+    /// Caller guarantees AVX2+GFNI, a non-empty `sources`, and equal lengths.
     #[target_feature(enable = "avx2,gfni")]
     unsafe fn raid_pq_gfni_inner(sources: &[&[u8]], p: &mut [u8], q: &mut [u8]) {
-        let n = p.len();
-        let last = sources.len() - 1;
-        let mul2 = _mm256_set1_epi64x(tables::AFFINE[2] as i64);
-        let mut i = 0usize;
-        while i + 128 <= n {
-            // SAFETY: i + 128 <= n == every slice's len (asserted by wrapper).
-            unsafe {
-                let lp = sources[last].as_ptr().add(i);
-                let mut pw = [
-                    _mm256_loadu_si256(lp as *const __m256i),
-                    _mm256_loadu_si256(lp.add(32) as *const __m256i),
-                    _mm256_loadu_si256(lp.add(64) as *const __m256i),
-                    _mm256_loadu_si256(lp.add(96) as *const __m256i),
-                ];
-                let mut qw = pw;
-                for j in (0..last).rev() {
-                    let sp = sources[j].as_ptr().add(i);
-                    for c in 0..4 {
-                        let s = _mm256_loadu_si256(sp.add(c * 32) as *const __m256i);
-                        pw[c] = _mm256_xor_si256(pw[c], s);
-                        qw[c] =
-                            _mm256_xor_si256(s, _mm256_gf2p8affine_epi64_epi8::<0>(qw[c], mul2));
-                    }
-                }
-                for c in 0..4 {
-                    _mm256_storeu_si256(p.as_mut_ptr().add(i + c * 32) as *mut __m256i, pw[c]);
-                    _mm256_storeu_si256(q.as_mut_ptr().add(i + c * 32) as *mut __m256i, qw[c]);
-                }
-            }
-            i += 128;
-        }
-        while i + 32 <= n {
-            // SAFETY: i + 32 <= n == every slice's len (asserted by wrapper).
-            unsafe {
-                let s_last = _mm256_loadu_si256(sources[last].as_ptr().add(i) as *const __m256i);
-                let mut pw = s_last;
-                let mut qw = s_last;
-                for j in (0..last).rev() {
-                    let s = _mm256_loadu_si256(sources[j].as_ptr().add(i) as *const __m256i);
-                    pw = _mm256_xor_si256(pw, s);
-                    qw = _mm256_xor_si256(s, _mm256_gf2p8affine_epi64_epi8::<0>(qw, mul2));
-                }
-                _mm256_storeu_si256(p.as_mut_ptr().add(i) as *mut __m256i, pw);
-                _mm256_storeu_si256(q.as_mut_ptr().add(i) as *mut __m256i, qw);
-            }
-            i += 32;
-        }
-        for x in i..n {
-            let mut pb = sources[last][x];
-            let mut qb = pb;
-            for j in (0..last).rev() {
-                let s = sources[j][x];
-                pb ^= s;
-                qb = s ^ ((qb << 1) ^ (if qb & 0x80 != 0 { 0x1d } else { 0 }));
-            }
-            p[x] = pb;
-            q[x] = qb;
-        }
+        let m = _mm256_set1_epi64x(tables::AFFINE[2] as i64);
+        // SAFETY: forwarded contract.
+        unsafe { pq_run_avx2::<true>(sources, p, q, m) }
     }
 
     pub(crate) fn raid_pq_gfni(sources: &[&[u8]], p: &mut [u8], q: &mut [u8]) {
@@ -1153,6 +1212,156 @@ pub(crate) mod imp {
         unsafe { raid_pq_gfni_inner(sources, p, q) }
     }
 
+    /// XOR `C` 16-byte chunks at offset `at` across every source.
+    ///
+    /// # Safety
+    /// SSE2 enabled in the caller; `sources` not empty; every source and `dst`
+    /// valid for `at + 16 * C` bytes.
+    #[inline(always)]
+    #[allow(clippy::needless_range_loop)] // `c` is also the byte offset
+    unsafe fn xor_step_sse2<const C: usize>(sources: &[&[u8]], dst: *mut u8, at: usize) {
+        let (first, rest) = sources.split_first().expect("asserted by the wrapper");
+        // SAFETY: bounds are this function's contract.
+        unsafe {
+            let mut a = [_mm_setzero_si128(); C];
+            for c in 0..C {
+                a[c] = _mm_loadu_si128(first.as_ptr().add(at + 16 * c) as *const __m128i);
+            }
+            for s in rest {
+                let p = s.as_ptr().add(at);
+                for c in 0..C {
+                    a[c] = _mm_xor_si128(a[c], _mm_loadu_si128(p.add(16 * c) as *const __m128i));
+                }
+            }
+            for c in 0..C {
+                _mm_storeu_si128(dst.add(at + 16 * c) as *mut __m128i, a[c]);
+            }
+        }
+    }
+
+    /// XOR parity in one pass: 128-byte blocks, 16-byte steps, then the last
+    /// 16 bytes again as one whole vector (XOR generation overwrites), or
+    /// overlapped partial loads under 16 bytes.
+    ///
+    /// # Safety
+    /// Caller guarantees SSE2, a non-empty `sources`, and equal slice lengths.
+    unsafe fn raid_xor_sse2_inner(sources: &[&[u8]], parity: &mut [u8]) {
+        let n = parity.len();
+        let dst = parity.as_mut_ptr();
+        let mut i = 0usize;
+        // SAFETY: every window ends at or below n == every slice's len.
+        unsafe {
+            while i + 128 <= n {
+                xor_step_sse2::<8>(sources, dst, i);
+                i += 128;
+            }
+            while i + 16 <= n {
+                xor_step_sse2::<1>(sources, dst, i);
+                i += 16;
+            }
+            if i >= n {
+                return;
+            }
+            if n >= 16 {
+                return xor_step_sse2::<1>(sources, dst, n - 16);
+            }
+            let mut a = _mm_setzero_si128();
+            for s in sources {
+                a = _mm_xor_si128(a, gather16(s.as_ptr(), n));
+            }
+            scatter16(dst, n, a);
+        }
+    }
+
+    /// Multiply every byte lane by 2 in GF(2^8); `m` is the splatted 0x1d.
+    ///
+    /// # Safety
+    /// SSE2 (baseline).
+    #[inline(always)]
+    unsafe fn mul2_sse2(q: __m128i, m: __m128i) -> __m128i {
+        // SAFETY: SSE2 is baseline on x86-64; no memory is touched.
+        unsafe {
+            let fold = _mm_and_si128(_mm_cmpgt_epi8(_mm_setzero_si128(), q), m);
+            _mm_xor_si128(_mm_add_epi8(q, q), fold)
+        }
+    }
+
+    /// P+Q for `C` 16-byte chunks at offset `at`, Horner from the last source.
+    /// The x2 recurrence is a serial chain per chunk, so `C` independent chains
+    /// hide its latency.
+    ///
+    /// # Safety
+    /// Features as [`mul2_sse2`]; `sources` not empty; every source, `p` and `q`
+    /// valid for `at + 16 * C` bytes.
+    #[inline(always)]
+    #[allow(clippy::needless_range_loop)] // `c` is also the byte offset
+    unsafe fn pq_step_sse2<const C: usize>(
+        sources: &[&[u8]],
+        p: *mut u8,
+        q: *mut u8,
+        m: __m128i,
+        at: usize,
+    ) {
+        let (last, rest) = sources.split_last().expect("asserted by the wrapper");
+        // SAFETY: bounds are this function's contract.
+        unsafe {
+            let mut pw = [_mm_setzero_si128(); C];
+            for c in 0..C {
+                pw[c] = _mm_loadu_si128(last.as_ptr().add(at + 16 * c) as *const __m128i);
+            }
+            let mut qw = pw;
+            for s in rest.iter().rev() {
+                let sp = s.as_ptr().add(at);
+                for c in 0..C {
+                    let v = _mm_loadu_si128(sp.add(16 * c) as *const __m128i);
+                    pw[c] = _mm_xor_si128(pw[c], v);
+                    qw[c] = _mm_xor_si128(v, mul2_sse2(qw[c], m));
+                }
+            }
+            for c in 0..C {
+                _mm_storeu_si128(p.add(at + 16 * c) as *mut __m128i, pw[c]);
+                _mm_storeu_si128(q.add(at + 16 * c) as *mut __m128i, qw[c]);
+            }
+        }
+    }
+
+    /// The P+Q driver: quad chunks, single chunks, then the last 16 bytes again
+    /// as one whole vector, or overlapped partial loads under 16 bytes.
+    ///
+    /// # Safety
+    /// Features as [`mul2_sse2`]; `sources` not empty; equal slice lengths.
+    #[inline(always)]
+    unsafe fn pq_run_sse2(sources: &[&[u8]], p: &mut [u8], q: &mut [u8], m: __m128i) {
+        let n = p.len();
+        let (pp, qp) = (p.as_mut_ptr(), q.as_mut_ptr());
+        let mut i = 0usize;
+        // SAFETY: every window ends at or below n == every slice's len.
+        unsafe {
+            while i + 64 <= n {
+                pq_step_sse2::<4>(sources, pp, qp, m, i);
+                i += 64;
+            }
+            while i + 16 <= n {
+                pq_step_sse2::<1>(sources, pp, qp, m, i);
+                i += 16;
+            }
+            if i >= n {
+                return;
+            }
+            if n >= 16 {
+                return pq_step_sse2::<1>(sources, pp, qp, m, n - 16);
+            }
+            let (mut pw, mut qw) = (_mm_setzero_si128(), _mm_setzero_si128());
+            for s in sources.iter().rev() {
+                let v = gather16(s.as_ptr(), n);
+                pw = _mm_xor_si128(pw, v);
+                qw = _mm_xor_si128(v, mul2_sse2(qw, m));
+            }
+            scatter16(pp, n, pw);
+            scatter16(qp, n, qw);
+        }
+    }
+
     /// SSE2 (baseline) RAID fallback: same single-pass fold shapes at 16-byte
     /// width, two streams per 32-byte chunk. No detection — SSE2 is x86-64
     /// baseline, so these are safe plain functions.
@@ -1162,32 +1371,8 @@ pub(crate) mod imp {
         }
         assert!(sources.len() >= 2, "xor needs two sources");
         ACCEL_CENSUS_BYTES.fetch_add((sources.len() * parity.len()) as u64, Ordering::Relaxed);
-        let n = parity.len();
-        let mut i = 0usize;
-        // SAFETY: SSE2 is baseline on x86-64; i + 32 <= n bounds every access.
-        unsafe {
-            while i + 32 <= n {
-                let mut a0 = _mm_loadu_si128(sources[0].as_ptr().add(i) as *const __m128i);
-                let mut a1 = _mm_loadu_si128(sources[0].as_ptr().add(i + 16) as *const __m128i);
-                for s in &sources[1..] {
-                    a0 = _mm_xor_si128(a0, _mm_loadu_si128(s.as_ptr().add(i) as *const __m128i));
-                    a1 = _mm_xor_si128(
-                        a1,
-                        _mm_loadu_si128(s.as_ptr().add(i + 16) as *const __m128i),
-                    );
-                }
-                _mm_storeu_si128(parity.as_mut_ptr().add(i) as *mut __m128i, a0);
-                _mm_storeu_si128(parity.as_mut_ptr().add(i + 16) as *mut __m128i, a1);
-                i += 32;
-            }
-        }
-        for x in i..n {
-            let mut acc = 0u8;
-            for s in sources {
-                acc ^= s[x];
-            }
-            parity[x] = acc;
-        }
+        // SAFETY: SSE2 is baseline on x86-64; lengths asserted.
+        unsafe { raid_xor_sse2_inner(sources, parity) }
     }
 
     pub(crate) fn raid_pq_sse2(sources: &[&[u8]], p: &mut [u8], q: &mut [u8]) {
@@ -1197,42 +1382,8 @@ pub(crate) mod imp {
         }
         assert!(sources.len() >= 2, "pq needs two sources");
         ACCEL_CENSUS_BYTES.fetch_add((sources.len() * p.len()) as u64, Ordering::Relaxed);
-        let n = p.len();
-        let last = sources.len() - 1;
-        let mut i = 0usize;
-        // SAFETY: SSE2 is baseline on x86-64; i + 16 <= n bounds every access.
-        unsafe {
-            let poly = _mm_set1_epi8(0x1d);
-            let zero = _mm_setzero_si128();
-            while i + 16 <= n {
-                let s_last = _mm_loadu_si128(sources[last].as_ptr().add(i) as *const __m128i);
-                let mut pw = s_last;
-                let mut qw = s_last;
-                for j in (0..last).rev() {
-                    let s = _mm_loadu_si128(sources[j].as_ptr().add(i) as *const __m128i);
-                    pw = _mm_xor_si128(pw, s);
-                    let doubled = _mm_xor_si128(
-                        _mm_add_epi8(qw, qw),
-                        _mm_and_si128(_mm_cmpgt_epi8(zero, qw), poly),
-                    );
-                    qw = _mm_xor_si128(s, doubled);
-                }
-                _mm_storeu_si128(p.as_mut_ptr().add(i) as *mut __m128i, pw);
-                _mm_storeu_si128(q.as_mut_ptr().add(i) as *mut __m128i, qw);
-                i += 16;
-            }
-        }
-        for x in i..n {
-            let mut pb = sources[last][x];
-            let mut qb = pb;
-            for j in (0..last).rev() {
-                let s = sources[j][x];
-                pb ^= s;
-                qb = s ^ ((qb << 1) ^ (if qb & 0x80 != 0 { 0x1d } else { 0 }));
-            }
-            p[x] = pb;
-            q[x] = qb;
-        }
+        // SAFETY: SSE2 is baseline on x86-64; lengths asserted.
+        unsafe { pq_run_sse2(sources, p, q, _mm_set1_epi8(0x1d)) }
     }
 
     /// Shared validation for fused update wrappers.

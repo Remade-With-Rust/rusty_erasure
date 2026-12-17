@@ -1,10 +1,14 @@
 //! Arch-shared scalar tail for nibble-table encode kernels: finish bytes
-//! `[i..len)` exactly as the scalar oracle would. Used by the x86, aarch64,
-//! and wasm kernels so every architecture's tail is the same proven code.
+//! `[i..len)` exactly as the scalar oracle would. Used by the aarch64 and wasm
+//! kernels for shards shorter than one vector; anything longer re-encodes its
+//! last vector instead, and x86 gathers partial vectors (`x86::imp::gather`).
 
 use rusty_erasure_core::tables::{TABLE_BYTES, table_mul};
 
 pub(crate) fn encode_tail_nibble(gftbls: &[u8], data: &[&[u8]], out: &mut [&mut [u8]], i: usize) {
+    if out.first().is_none_or(|o| i >= o.len()) {
+        return;
+    }
     let k = data.len();
     for (r, dest) in out.iter_mut().enumerate() {
         for (x, d) in dest[i..].iter_mut().enumerate() {
