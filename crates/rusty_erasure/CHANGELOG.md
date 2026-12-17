@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.5](https://github.com/Remade-With-Rust/rusty_erasure/compare/rusty_erasure-v0.4.4...rusty_erasure-v0.4.5) - 2026-12-17
+
+### Other
+
+- Scale the new exhaustive tests under Miri
+- lead with the measured wins
+- Publish the ten-vein clock results, losses included
+- Prove the new tail windows; changelog and unsafe inventory
+- Vein 9: ISA-L compat calls dispatch whatever the buffer length
+- Vein 8: const nibble tables, one-load inverses, no capacity re-checks
+- Vein 6: SIMD RAID checkers on every ISA, and verify a tile at a time
+- 37,993 active installs
+- 36,705 active installs
+- 12,096 active installs
+
 ## [0.4.4](https://github.com/Remade-With-Rust/rusty_erasure/compare/rusty_erasure-v0.4.3...rusty_erasure-v0.4.4) - 2026-11-23
 
 ### Other
