@@ -6,6 +6,44 @@ changes are called out explicitly, per the hardening standard (H-38).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+Fewer instructions everywhere, and no shard length, parity count or checker
+left on a scalar path. **Encoded output is unchanged and remains byte-identical
+to Intel ISA-L** (902/902 full-grid cases replayed).
+
+### Performance
+
+Exact retired instructions per call, 10 data shards of 4 KiB unless noted:
+
+| | 0.4.4 | now | ISA-L |
+|---|--:|--:|--:|
+| encode (10,4) | 29,499 | 16,992 | 22,265 |
+| encode (20,8) | 249,450 | 70,296 | 78,356 |
+| encode (10,4), 1500 B | 82,902 | 6,557 | 9,203 |
+| update (10,4) | 2,681 | 2,110 | 2,760 |
+| `xor_check` | 52,363 | 2,483 | 4,278 |
+| `pq_check` | 96,958 | 7,054 | 23,774 |
+| decode plan (10,4), 2 lost | 12,961 | 3,122 | 25,441 |
+
+- Shards whose length is not a multiple of 32 no longer finish byte by byte.
+- `xor_check` and `pq_check` are dispatched to SIMD on x86-64, aarch64 and wasm.
+- Vandermonde matrices with one or two parity shards encode on the RAID kernels,
+  as does rebuilding one lost shard from a Vandermonde P row.
+- `isal::*` calls with buffers longer than `len` use the SIMD kernels.
+- `verify` uses 16 KiB of scratch for (10,4) whatever the shard size, and stops
+  at the first bad 4 KiB.
+
+### Added
+
+- `rusty_erasure_accel::raid_check_kernels` and `RaidCheckKernels`;
+  `tables::nibble_table` and `tables::affine_table`.
+
+### Fixed
+
+- `isal::ec_encode_data` and `ec_encode_data_update` with zero output rows
+  return `Ok` instead of panicking on a kernel length assertion.
+
 ## [0.4.2] — 2026-10-08
 
 Allocator update; no API change (`cargo semver-checks` against crates.io: no semver update required).

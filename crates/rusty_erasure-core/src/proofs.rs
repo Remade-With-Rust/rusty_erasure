@@ -196,3 +196,59 @@ fn chunked_loop_never_reads_past_end() {
     // The tail that remains is a valid, smaller problem.
     assert!(n - (i + step) < n);
 }
+
+/// The overlapped tail: with bytes `[i, n)` left and at least one whole vector
+/// in the buffer, the kernels process `[n - w, n)` again. That window must lie
+/// inside the buffer and cover everything that was left.
+#[kani::proof]
+fn overlapped_tail_covers_the_remainder() {
+    let n: usize = kani::any();
+    let i: usize = kani::any();
+    let w: usize = kani::any();
+    kani::assume(w == 16 || w == 32);
+    kani::assume(n >= w && i < n);
+    kani::assume(n - i < w); // the single-vector loop has finished
+
+    let at = n - w;
+    assert!(at + w == n); // ends exactly at the buffer's end
+    assert!(at <= i); // and starts at or before the first byte left
+}
+
+/// Partial loads (`gather`/`scatter`): for `n` bytes below one vector, the two
+/// windows `[0, w)` and `[n - w, n)` of the chosen width stay inside the buffer
+/// and leave no byte uncovered. Below four bytes it is bytes 0, n/2 and n-1.
+#[kani::proof]
+fn partial_load_windows_are_exact() {
+    let n: usize = kani::any();
+    let b: usize = kani::any();
+    kani::assume(n >= 1 && n < 32 && b < n);
+    if n >= 4 {
+        let w = if n >= 16 {
+            16
+        } else if n >= 8 {
+            8
+        } else {
+            4
+        };
+        assert!(w <= n);
+        assert!(b < w || b >= n - w);
+    } else {
+        assert!(n / 2 < n);
+        assert!(b == 0 || b == n / 2 || b == n - 1);
+    }
+}
+
+/// The block-loop bound `i + (n - i) / w * w`: computing it once replaced a
+/// per-iteration `i + w <= n`. It never exceeds `n`, so every step that starts
+/// below it ends inside the buffer, and what remains is under one block.
+#[kani::proof]
+fn precomputed_loop_end_is_in_bounds() {
+    let n: usize = kani::any();
+    let i: usize = kani::any();
+    let w: usize = kani::any();
+    kani::assume(w == 16 || w == 32 || w == 64 || w == 128 || w == 256);
+    kani::assume(i <= n);
+    let end = i + (n - i) / w * w;
+    assert!(end <= n);
+    assert!(n - end < w);
+}

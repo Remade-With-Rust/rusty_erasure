@@ -34,7 +34,7 @@ parameters ISA-L leaves undefined. No C, no NASM, no GPL anywhere in the build.
   recovery and RAID-6 P+Q, each accelerated on x86-64 (SSSE3 / AVX2 /
   AVX2-GFNI), aarch64 NEON and wasm SIMD128 — the same code path proven
   byte-identical on all three.
-- **Evidence, not adjectives**: ten Kani proofs over the arithmetic the
+- **Evidence, not adjectives**: thirteen Kani proofs over the arithmetic the
   `unsafe` rests on, ASan fuzzing on x86 *and* aarch64, Miri that demonstrably
   reaches the SIMD kernels, and a full-grid conformance job that regenerates
   its vectors from upstream ISA-L on every run.
@@ -95,7 +95,7 @@ against golden vectors generated from real ISA-L v2.32.1:
   oracle** on x86-64 (SSSE3/AVX2/AVX2-GFNI), aarch64 NEON and wasm SIMD128 —
   the last two executed in CI under qemu and wasmtime, not merely compiled.
 - **Miri** (31 tests, zero UB), **ASan fuzzing** across six targets with zero
-  open crashers, and **ten Kani proof harnesses** over the arithmetic the
+  open crashers, and **thirteen Kani proof harnesses** over the arithmetic the
   `// SAFETY:` comments assert.
 - **End-to-end on a real vault:** a 730 MB Deputy snapshot sharded 4+2, two
   *data* shards deleted to force both parity shards through decode, restored to
