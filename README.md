@@ -11,17 +11,29 @@ FREE RAG Converter Online -- <a href="https://RAGconverter.com">RAGconverter.com
 # rusty_erasure
 
 Intel [ISA-L](https://github.com/intel/isa-l)'s **erasure coding**, rebuilt in
-pure **Rust** — a matrix-flexible GF(2^8) **Reed-Solomon** engine with encode,
-incremental update and first-class recovery, plus RAID-6 P+Q. Byte-identical to
-ISA-L, faster than its hand-written AVX2-GFNI assembly, and it validates the
-parameters ISA-L leaves undefined. No C, no NASM, no GPL anywhere in the build.
+pure **Rust**, and **up to 1.5× faster than Intel's own hand-written AVX2-GFNI
+assembly** at encoding. Same bytes out, no C, no NASM, no GPL. A matrix-flexible
+GF(2^8) **Reed-Solomon** engine with encode, incremental update and first-class
+recovery, plus RAID-6 P+Q, and it validates the parameters ISA-L leaves
+undefined.
 
 ## ⚡ The headline
 
-- **Faster than Intel's own assembly** on the same silicon, interleaved and
-  pinned: encode **1.06×–1.52×** from 1,500-byte shards up, RAID checks
-  **1.30×–1.94×**, recovery plans **9×** and more. Update, rebuild and P+Q are
-  level with it. Two cells are behind, and the table below shows them.
+- **We beat Intel's assembly on every encode we timed from 1,500 bytes up**:
+  **1.43×** on the standard (10,4) × 64 KiB stripe, **1.50×** at 1 MiB, and
+  **1.52×** on 1,500-byte shards, a length that is not a multiple of any vector
+  width. Same silicon, same core, interleaved runs.
+- **Recovery plans in 167 nanoseconds.** Lose 2 shards of a (10,4) stripe and the
+  decode matrix is ready **9.4× sooner** than ISA-L's; lose 4 of a (20,8) and it
+  is **30×**. We solve for what was lost, not for the whole stripe.
+- **RAID-6 checking at nearly twice ISA-L's speed**: `pq_check` **1.94×**,
+  `xor_check` **1.30×**.
+- **Less work, not just faster work.** A (10,4) × 4 KiB encode retires 16,992
+  instructions to ISA-L's 22,265. The counter that says so is
+  [in the repo](tools/bench/ir/README.md), so you can check.
+- **We publish the cells we lose, too.** Update, rebuild and P+Q generation tie;
+  RAID xor generation and 32-byte shards trail. They are all
+  [in the table](#performance-interleaved-pinned).
 - **Byte-identical to ISA-L**, proven rather than asserted: **902/902**
   full-grid configurations, **65,536/65,536** GF products, **1470/1470**
   exhaustive loss patterns.
@@ -39,14 +51,13 @@ parameters ISA-L leaves undefined. No C, no NASM, no GPL anywhere in the build.
   reaches the SIMD kernels, and a full-grid conformance job that regenerates
   its vectors from upstream ISA-L on every run.
 
-> **Status: `0.4.4` is the current crates.io release; the performance numbers
-> below are for the unreleased code on top of it** (see CHANGELOG). Every kernel
-> is deployed on every architecture it can run on, RAID-6 included, and the core
-> also builds on 32-bit bare metal. The public API is settled and **encoded output is frozen**: shards
-> written by any build stay readable, and stay byte-identical to ISA-L. Every
-> claim in this README has an entry in
-> [`corpus/LEDGER.md`](corpus/LEDGER.md) with the run that produced it — see
-> [CHANGELOG.md](CHANGELOG.md) for what each release added.
+> **Status: complete and conformant.** The performance numbers on this page are
+> for releases after `0.4.4` (see [CHANGELOG.md](CHANGELOG.md)). Every kernel is
+> deployed on every architecture it can run on, RAID-6 included, and the core
+> also builds on 32-bit bare metal. The public API is settled and **encoded
+> output is frozen**: shards written by any build stay readable, and stay
+> byte-identical to ISA-L. Every claim in this README has an entry in
+> [`corpus/LEDGER.md`](corpus/LEDGER.md) with the run that produced it.
 
 ## Performance (interleaved, pinned)
 
