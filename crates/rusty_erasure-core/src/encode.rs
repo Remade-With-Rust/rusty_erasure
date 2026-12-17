@@ -188,21 +188,35 @@ impl Coder {
         let len = parity.first().map_or(0, |b| b.len());
         check_lens(parity.iter().map(|b| b.len()), len, self.k())?;
         self.check_data(data, len)?;
-        // One fused kernel call re-encodes every parity row in a single walk
-        // of the sources (brick: data was read p times, once per row — the
-        // census counter shows k*len counted bytes per verify instead of
-        // p*k*len). Memory cost: a p*len scratch instead of len.
-        let p = self.p();
         if len == 0 {
             return Ok(true);
         }
-        let mut scratch = vec![0u8; p * len];
-        {
-            let mut rows: Vec<&mut [u8]> = scratch.chunks_mut(len).collect();
-            (self.kernels.encode)(&self.gftbls, data, &mut rows);
-        }
-        for (l, expect) in parity.iter().enumerate() {
-            if &scratch[l * len..(l + 1) * len] != *expect {
+        // Re-encode a tile at a time and compare as we go. Each tile is one
+        // fused walk of the sources; the scratch is `p` tiles, not `p` whole
+        // shards (4 MiB for (10,4) at 1 MiB), it stays in cache, and a corrupt
+        // stripe is rejected at its first bad tile.
+        const TILE: usize = 4096;
+        let tile = len.min(TILE);
+        let mut scratch = vec![0u8; parity.len() * tile];
+        let mut rows: Vec<&mut [u8]> = scratch.chunks_mut(tile).collect();
+        let mut src = data.to_vec();
+        for at in (0..len).step_by(tile) {
+            let n = (len - at).min(tile);
+            for (s, d) in src.iter_mut().zip(data) {
+                *s = &d[at..at + n];
+            }
+            if n < tile {
+                // The last, short tile: trim the rows in place.
+                for r in &mut rows {
+                    *r = &mut core::mem::take(r)[..n];
+                }
+            }
+            (self.kernels.encode)(&self.gftbls, &src, &mut rows);
+            if rows
+                .iter()
+                .zip(parity)
+                .any(|(r, want)| **r != want[at..at + n])
+            {
                 return Ok(false);
             }
         }

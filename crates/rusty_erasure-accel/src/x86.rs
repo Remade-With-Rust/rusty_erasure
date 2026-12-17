@@ -183,6 +183,53 @@ pub fn raid_kernels_at(level: Level) -> Option<crate::RaidKernels> {
     }
 }
 
+/// The best RAID checker pair for the running CPU, or `None` off-x86. Pass or
+/// fail only; `rusty_erasure_core::raid::pq_check` names the exact byte.
+pub fn raid_check_kernels() -> Option<crate::RaidCheckKernels> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static CHOICE: std::sync::OnceLock<Option<crate::RaidCheckKernels>> =
+            std::sync::OnceLock::new();
+        *CHOICE.get_or_init(|| {
+            raid_check_kernels_at(Level::Gfni)
+                .or_else(|| raid_check_kernels_at(Level::Avx2))
+                .or_else(|| raid_check_kernels_at(Level::Ssse3))
+        })
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    None
+}
+
+/// The checker pair for one specific level (Ssse3 stands for the SSE2
+/// baseline), or `None` when the CPU lacks it. For the oracle tests;
+/// production wants [`raid_check_kernels`].
+pub fn raid_check_kernels_at(level: Level) -> Option<crate::RaidCheckKernels> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        match level {
+            Level::Gfni
+                if std::arch::is_x86_feature_detected!("gfni")
+                    && std::arch::is_x86_feature_detected!("avx2") =>
+            {
+                Some((imp::xor_check_avx2, imp::pq_check_gfni))
+            }
+            Level::Avx2 if std::arch::is_x86_feature_detected!("avx2") => {
+                Some((imp::xor_check_avx2, imp::pq_check_avx2))
+            }
+            Level::Ssse3 => Some((
+                |v| crate::check::xor_check_tiled(v, imp::raid_xor_sse2),
+                |s, p, q| crate::check::pq_check_tiled(s, p, q, imp::raid_pq_sse2),
+            )),
+            _ => None,
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = level;
+        None
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod imp {
     use super::*;
@@ -1740,5 +1787,216 @@ pub(crate) mod imp {
         // SAFETY: handed out only after gfni detection; table and slice lengths
         // asserted above.
         unsafe { update_group_gfni::<1>(tbl.as_ptr(), 0, src, &mut [dest]) }
+    }
+
+    // ---------------- RAID checkers ----------------
+
+    /// XOR `C` chunks at `at` across every vector and OR the residues: the
+    /// result is all-zero exactly when those bytes are consistent.
+    ///
+    /// # Safety
+    /// AVX2 enabled in the caller; `vects` not empty; every vector valid for
+    /// `at + 32 * C` bytes.
+    #[inline(always)]
+    #[allow(clippy::needless_range_loop)] // `c` is also the byte offset
+    unsafe fn xor_residue<const C: usize>(vects: &[&[u8]], at: usize) -> __m256i {
+        let (first, rest) = vects.split_first().expect("asserted by the wrapper");
+        // SAFETY: bounds are this function's contract.
+        unsafe {
+            let mut a = [_mm256_setzero_si256(); C];
+            for c in 0..C {
+                a[c] = _mm256_loadu_si256(first.as_ptr().add(at + 32 * c) as *const __m256i);
+            }
+            for s in rest {
+                let p = s.as_ptr().add(at);
+                for c in 0..C {
+                    a[c] =
+                        _mm256_xor_si256(a[c], _mm256_loadu_si256(p.add(32 * c) as *const __m256i));
+                }
+            }
+            let mut o = a[0];
+            for c in 1..C {
+                o = _mm256_or_si256(o, a[c]);
+            }
+            o
+        }
+    }
+
+    /// # Safety
+    /// Caller guarantees AVX2, a non-empty `vects`, and equal slice lengths.
+    #[target_feature(enable = "avx2")]
+    unsafe fn xor_check_avx2_inner(vects: &[&[u8]]) -> bool {
+        let n = vects[0].len();
+        let clean = |v: __m256i| _mm256_testz_si256(v, v) == 1;
+        let mut i = 0usize;
+        // SAFETY: every window ends at or below n == every slice's len.
+        unsafe {
+            let end = n / 256 * 256;
+            while i < end {
+                if !clean(xor_residue::<8>(vects, i)) {
+                    return false;
+                }
+                i = i.wrapping_add(256);
+            }
+            let end = i + (n - i) / 32 * 32;
+            while i < end {
+                if !clean(xor_residue::<1>(vects, i)) {
+                    return false;
+                }
+                i = i.wrapping_add(32);
+            }
+            if i >= n {
+                return true;
+            }
+            if n >= 32 {
+                return clean(xor_residue::<1>(vects, n - 32));
+            }
+            let mut a = _mm256_setzero_si256();
+            for s in vects {
+                a = _mm256_xor_si256(a, gather(s.as_ptr(), n));
+            }
+            clean(a)
+        }
+    }
+
+    pub(crate) fn xor_check_avx2(vects: &[&[u8]]) -> bool {
+        assert!(vects.len() >= 2, "xor check needs two vectors");
+        let n = vects[0].len();
+        assert!(
+            vects.iter().fold(0, |d, s| d | (s.len() ^ n)) == 0,
+            "xor check length mismatch"
+        );
+        ACCEL_CENSUS_BYTES.fetch_add((vects.len() * n) as u64, Ordering::Relaxed);
+        // SAFETY: handed out only after avx2 detection; lengths asserted.
+        unsafe { xor_check_avx2_inner(vects) }
+    }
+
+    /// Recompute P and Q for `C` chunks at `at` and OR their differences from
+    /// the stored parity.
+    ///
+    /// # Safety
+    /// Features as [`mul2_avx2`]; `sources` not empty; every source, `p` and
+    /// `q` valid for `at + 32 * C` bytes.
+    #[inline(always)]
+    #[allow(clippy::needless_range_loop)] // `c` is also the byte offset
+    unsafe fn pq_residue<const C: usize, const GFNI: bool>(
+        sources: &[&[u8]],
+        p: *const u8,
+        q: *const u8,
+        m: __m256i,
+        at: usize,
+    ) -> __m256i {
+        let (last, rest) = sources.split_last().expect("asserted by the wrapper");
+        // SAFETY: bounds are this function's contract.
+        unsafe {
+            let mut pw = [_mm256_setzero_si256(); C];
+            for c in 0..C {
+                pw[c] = _mm256_loadu_si256(last.as_ptr().add(at + 32 * c) as *const __m256i);
+            }
+            let mut qw = pw;
+            for s in rest.iter().rev() {
+                let sp = s.as_ptr().add(at);
+                for c in 0..C {
+                    let v = _mm256_loadu_si256(sp.add(32 * c) as *const __m256i);
+                    pw[c] = _mm256_xor_si256(pw[c], v);
+                    qw[c] = _mm256_xor_si256(v, mul2_avx2::<GFNI>(qw[c], m));
+                }
+            }
+            let mut o = _mm256_setzero_si256();
+            for c in 0..C {
+                let pv = _mm256_loadu_si256(p.add(at + 32 * c) as *const __m256i);
+                let qv = _mm256_loadu_si256(q.add(at + 32 * c) as *const __m256i);
+                o = _mm256_or_si256(o, _mm256_xor_si256(pw[c], pv));
+                o = _mm256_or_si256(o, _mm256_xor_si256(qw[c], qv));
+            }
+            o
+        }
+    }
+
+    /// # Safety
+    /// Features as [`mul2_avx2`]; `sources` not empty; equal slice lengths.
+    #[inline(always)]
+    unsafe fn pq_check_run<const GFNI: bool>(
+        sources: &[&[u8]],
+        p: &[u8],
+        q: &[u8],
+        m: __m256i,
+    ) -> bool {
+        let n = p.len();
+        let (pp, qp) = (p.as_ptr(), q.as_ptr());
+        let mut i = 0usize;
+        // SAFETY: every window ends at or below n == every slice's len.
+        unsafe {
+            let clean = |v: __m256i| _mm256_testz_si256(v, v) == 1;
+            let end = n / 128 * 128;
+            while i < end {
+                if !clean(pq_residue::<4, GFNI>(sources, pp, qp, m, i)) {
+                    return false;
+                }
+                i = i.wrapping_add(128);
+            }
+            let end = i + (n - i) / 32 * 32;
+            while i < end {
+                if !clean(pq_residue::<1, GFNI>(sources, pp, qp, m, i)) {
+                    return false;
+                }
+                i = i.wrapping_add(32);
+            }
+            if i >= n {
+                return true;
+            }
+            if n >= 32 {
+                return clean(pq_residue::<1, GFNI>(sources, pp, qp, m, n - 32));
+            }
+            let (mut pw, mut qw) = (_mm256_setzero_si256(), _mm256_setzero_si256());
+            for s in sources.iter().rev() {
+                let v = gather(s.as_ptr(), n);
+                pw = _mm256_xor_si256(pw, v);
+                qw = _mm256_xor_si256(v, mul2_avx2::<GFNI>(qw, m));
+            }
+            clean(_mm256_or_si256(
+                _mm256_xor_si256(pw, gather(pp, n)),
+                _mm256_xor_si256(qw, gather(qp, n)),
+            ))
+        }
+    }
+
+    /// # Safety
+    /// Caller guarantees AVX2, a non-empty `sources`, and equal slice lengths.
+    #[target_feature(enable = "avx2")]
+    unsafe fn pq_check_avx2_inner(sources: &[&[u8]], p: &[u8], q: &[u8]) -> bool {
+        // SAFETY: forwarded contract.
+        unsafe { pq_check_run::<false>(sources, p, q, _mm256_set1_epi8(0x1d)) }
+    }
+
+    /// # Safety
+    /// Caller guarantees AVX2+GFNI, a non-empty `sources`, and equal lengths.
+    #[target_feature(enable = "avx2,gfni")]
+    unsafe fn pq_check_gfni_inner(sources: &[&[u8]], p: &[u8], q: &[u8]) -> bool {
+        let m = _mm256_set1_epi64x(tables::AFFINE[2] as i64);
+        // SAFETY: forwarded contract.
+        unsafe { pq_check_run::<true>(sources, p, q, m) }
+    }
+
+    fn check_pq(sources: &[&[u8]], p: &[u8], q: &[u8]) {
+        assert!(sources.len() >= 2, "pq check needs two sources");
+        let n = p.len();
+        assert!(
+            sources.iter().fold(q.len() ^ n, |d, s| d | (s.len() ^ n)) == 0,
+            "pq check length mismatch"
+        );
+        ACCEL_CENSUS_BYTES.fetch_add((sources.len() * n) as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn pq_check_avx2(sources: &[&[u8]], p: &[u8], q: &[u8]) -> bool {
+        check_pq(sources, p, q);
+        // SAFETY: handed out only after avx2 detection; lengths asserted.
+        unsafe { pq_check_avx2_inner(sources, p, q) }
+    }
+
+    pub(crate) fn pq_check_gfni(sources: &[&[u8]], p: &[u8], q: &[u8]) -> bool {
+        check_pq(sources, p, q);
+        // SAFETY: handed out only after avx2+gfni detection; lengths asserted.
+        unsafe { pq_check_gfni_inner(sources, p, q) }
     }
 }

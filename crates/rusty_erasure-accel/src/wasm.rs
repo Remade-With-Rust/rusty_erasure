@@ -380,6 +380,19 @@ pub fn raid_kernels() -> Option<crate::RaidKernels> {
     None
 }
 
+/// The RAID checkers for this set, built on its generators.
+pub fn raid_check_kernels() -> Option<crate::RaidCheckKernels> {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        Some((
+            |v| crate::check::xor_check_tiled(v, imp::raid_xor_simd128),
+            |s, p, q| crate::check::pq_check_tiled(s, p, q, imp::raid_pq_simd128),
+        ))
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    None
+}
+
 /// The SIMD128 kernel set (wasm32 built with `+simd128` only; `None`
 /// otherwise, including wasm builds without the feature).
 pub fn kernels() -> Option<rusty_erasure_core::kernel::Kernels> {

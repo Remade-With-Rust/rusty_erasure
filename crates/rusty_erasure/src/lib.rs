@@ -32,10 +32,44 @@ pub use rusty_erasure_core::{
 
 /// RAID parity ops, dispatched: AVX2 kernels when the CPU has them (byte-
 /// identical to the scalar core, oracle-tested), the core implementation
-/// otherwise. Checks always run the core code (they are already word-wide).
+/// otherwise. The checkers are dispatched the same way; a P+Q mismatch re-runs
+/// the core scan, which names the exact byte.
 pub mod raid {
-    pub use rusty_erasure_core::raid::{PqMismatch, PqParity, pq_check, xor_check};
+    pub use rusty_erasure_core::raid::{PqMismatch, PqParity};
     use rusty_erasure_core::{error::CodeError, raid as core_raid};
+
+    /// True when the XOR of ALL vectors (parity included) is zero — dispatched
+    /// `xor_check`.
+    pub fn xor_check(vects: &[&[u8]]) -> Result<bool, CodeError> {
+        #[cfg(feature = "accel")]
+        if let Some((check, _)) = rusty_erasure_accel::raid_check_kernels()
+            && vects.len() >= 2
+            && vects.iter().all(|v| v.len() == vects[0].len())
+        {
+            return Ok(check(vects));
+        }
+        core_raid::xor_check(vects)
+    }
+
+    /// Check sources against P and Q — dispatched `pq_check`. `Ok(None)` means
+    /// consistent; `Ok(Some(_))` names the first mismatch.
+    pub fn pq_check(
+        sources: &[&[u8]],
+        p: &[u8],
+        q: &[u8],
+    ) -> Result<Option<PqMismatch>, CodeError> {
+        #[cfg(feature = "accel")]
+        if let Some((_, check)) = rusty_erasure_accel::raid_check_kernels()
+            && sources.len() >= 2
+            && p.len() == q.len()
+            && sources.iter().all(|s| s.len() == p.len())
+            && check(sources, p, q)
+        {
+            return Ok(None);
+        }
+        // Invalid arguments, a real mismatch, or no SIMD set.
+        core_raid::pq_check(sources, p, q)
+    }
 
     /// XOR parity of ≥2 sources into `parity` — dispatched `xor_gen`.
     pub fn xor_gen(sources: &[&[u8]], parity: &mut [u8]) -> Result<(), CodeError> {

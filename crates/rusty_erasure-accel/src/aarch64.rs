@@ -363,6 +363,19 @@ pub fn raid_kernels() -> Option<crate::RaidKernels> {
     None
 }
 
+/// The RAID checkers for this set, built on its generators.
+pub fn raid_check_kernels() -> Option<crate::RaidCheckKernels> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        Some((
+            |v| crate::check::xor_check_tiled(v, imp::raid_xor_neon),
+            |s, p, q| crate::check::pq_check_tiled(s, p, q, imp::raid_pq_neon),
+        ))
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    None
+}
+
 /// The NEON kernel set (aarch64 targets only; `None` elsewhere).
 pub fn kernels() -> Option<rusty_erasure_core::kernel::Kernels> {
     #[cfg(target_arch = "aarch64")]

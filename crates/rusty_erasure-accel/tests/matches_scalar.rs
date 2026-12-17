@@ -381,3 +381,57 @@ fn avx2_dense_lengths_match_scalar() {
 fn gfni_dense_lengths_match_scalar() {
     check_dense_lengths(Level::Gfni);
 }
+
+/// Every checker pair, including the ones dispatch shadows: clean stripes
+/// pass, and one flipped bit at any byte of any vector fails.
+fn check_raid_checkers(level: Level) {
+    let Some((xor_check, pq_check)) = rusty_erasure_accel::x86::raid_check_kernels_at(level) else {
+        eprintln!("skipping raid checkers {level:?}: not supported on this CPU");
+        return;
+    };
+    let mut rng = Rng(0xC4EC_5EED);
+    for len in (0usize..=66).chain([127, 128, 129, 255, 256, 257, 1023, 1024, 1025]) {
+        for &n in &[2usize, 5] {
+            let mut v: Vec<Vec<u8>> = (0..n).map(|_| rng.bytes(len)).collect();
+            let (mut p, mut q) = (vec![0u8; len], vec![0u8; len]);
+            {
+                let refs: Vec<&[u8]> = v.iter().map(|s| s.as_slice()).collect();
+                rusty_erasure_core::raid::pq_gen(&refs, &mut p, &mut q).expect("core pq");
+            }
+            v.push(p);
+            v.push(q);
+            let run = |v: &[Vec<u8>]| {
+                let r: Vec<&[u8]> = v.iter().map(|s| s.as_slice()).collect();
+                (xor_check(&r[..=n]), pq_check(&r[..n], r[n], r[n + 1]))
+            };
+            assert_eq!(run(&v), (true, true), "{level:?} n={n} len={len}");
+            for vi in 0..n + 2 {
+                for b in 0..len {
+                    v[vi][b] ^= 0x80 >> (b % 8);
+                    let got = run(&v);
+                    assert_eq!(
+                        got,
+                        (vi == n + 1, false),
+                        "{level:?} n={n} len={len} {vi}/{b}"
+                    );
+                    v[vi][b] ^= 0x80 >> (b % 8);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn sse2_raid_checkers_catch_every_byte() {
+    check_raid_checkers(Level::Ssse3);
+}
+
+#[test]
+fn avx2_raid_checkers_catch_every_byte() {
+    check_raid_checkers(Level::Avx2);
+}
+
+#[test]
+fn gfni_raid_checkers_catch_every_byte() {
+    check_raid_checkers(Level::Gfni);
+}
