@@ -535,7 +535,12 @@ mod tests {
     #[test]
     fn systematic_decode_rows_match_full_inversion() {
         let mut singular = 0usize;
-        for (k, p) in [(1, 1), (1, 3), (2, 2), (3, 3), (4, 2), (5, 4), (6, 3)] {
+        let shapes: &[(usize, usize)] = if cfg!(miri) {
+            &[(1, 1), (2, 2), (3, 2)]
+        } else {
+            &[(1, 1), (1, 3), (2, 2), (3, 3), (4, 2), (5, 4), (6, 3)]
+        };
+        for &(k, p) in shapes {
             let n = k + p;
             // An all-equal parity block makes most multi-loss systems singular.
             let mut degenerate = Matrix::cauchy(k, p).expect("dims").as_bytes().to_vec();

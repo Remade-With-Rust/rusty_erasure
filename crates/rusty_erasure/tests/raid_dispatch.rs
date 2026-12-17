@@ -58,8 +58,18 @@ fn dispatched_raid_matches_core() {
 #[test]
 fn dispatched_checks_match_core_at_every_byte() {
     let mut rng = Rng(0xC4EC_0001);
-    for len in (0usize..=70).chain([127, 128, 129, 255, 256, 257, 300]) {
-        for &nsrc in &[2usize, 3, 10] {
+    // Quadratic in the length. Miri sees the scalar core here (no CPU feature
+    // is detected under it), so a few lengths cover what it can check.
+    let lens: Vec<usize> = if cfg!(miri) {
+        vec![0, 1, 7, 8, 9]
+    } else {
+        (0..=70)
+            .chain([127, 128, 129, 255, 256, 257, 300])
+            .collect()
+    };
+    let counts: &[usize] = if cfg!(miri) { &[2] } else { &[2, 3, 10] };
+    for len in lens {
+        for &nsrc in counts {
             let mut v: Vec<Vec<u8>> = (0..nsrc).map(|_| rng.bytes(len)).collect();
             let (mut p, mut q) = (vec![0u8; len], vec![0u8; len]);
             {
