@@ -13,13 +13,12 @@
 //! Buffers may be longer than `len`; exactly `len` bytes are processed —
 //! matching C pointer semantics safely.
 
-use core::sync::atomic::Ordering;
+use alloc::vec::Vec;
 
 use rusty_erasure_core::error::{CodeError, MatrixError};
 use rusty_erasure_core::kernel::Kernels;
-use rusty_erasure_core::kernel::SCALAR_CENSUS_BYTES;
 use rusty_erasure_core::matrix::invert_gauss_jordan;
-use rusty_erasure_core::tables::{TABLE_BYTES, nibble_table, table_mul};
+use rusty_erasure_core::tables::{TABLE_BYTES, nibble_table};
 use rusty_erasure_core::{gf, matrix};
 
 /// The best kernel set consuming ISA-L NIBBLE-format tables — never GFNI,
@@ -206,27 +205,31 @@ pub fn ec_encode_data(
             got: gftbls.len(),
         });
     }
-    // Exact-length buffers (the common case) go through the dispatched
-    // NIBBLE-format kernels — this function's `gftbls` contract IS the
-    // ec_init_tables nibble layout, so the GFNI set (affine tables) must
-    // never be used here (LEDGER M4's mixed-format lesson). Over-length
-    // buffers take the trimmed scalar path below.
-    if data.iter().all(|s| s.len() == len) && coding.iter().all(|c| c.len() == len) {
-        (nibble_kernels().encode)(&gftbls[..need], data, coding);
+    if rows == 0 || len == 0 {
         return Ok(());
     }
-    SCALAR_CENSUS_BYTES.fetch_add((k * len) as u64, Ordering::Relaxed);
-    for (l, out) in coding.iter_mut().enumerate() {
-        let out = &mut out[..len];
-        out.fill(0);
-        for (j, src) in data.iter().enumerate() {
-            let tbl = tbl_at(gftbls, l * k + j)?;
-            for (d, &s) in out.iter_mut().zip(&src[..len]) {
-                *d ^= table_mul(tbl, s);
-            }
-        }
+    // This function's `gftbls` contract IS the ec_init_tables nibble layout,
+    // so only the NIBBLE-format kernels apply, never GFNI (LEDGER M4).
+    let encode = nibble_kernels().encode;
+    let tables = &gftbls[..need];
+    if data.iter().all(|s| s.len() == len) && coding.iter().all(|c| c.len() == len) {
+        encode(tables, data, coding);
+    } else {
+        // Longer buffers are trimmed to `len` and take the same kernels. They
+        // used to fall to a scalar loop, 38x the instructions.
+        encode(tables, &trim(data, len), &mut trim_mut(coding, len));
     }
     Ok(())
+}
+
+/// `len`-byte prefixes of buffers already checked to be at least that long.
+fn trim<'a>(bufs: &[&'a [u8]], len: usize) -> Vec<&'a [u8]> {
+    bufs.iter().map(|b| &b[..len]).collect()
+}
+
+/// [`trim`] for outputs.
+fn trim_mut<'a>(bufs: &'a mut [&mut [u8]], len: usize) -> Vec<&'a mut [u8]> {
+    bufs.iter_mut().map(|b| &mut b[..len]).collect()
 }
 
 /// Fold one source (index `vec_i`) into `rows` parity vectors — ISA-L
@@ -265,19 +268,16 @@ pub fn ec_encode_data_update(
             });
         }
     }
-    if data.len() == len && coding.iter().all(|c| c.len() == len) {
-        let need = ((rows.saturating_sub(1)) * k + vec_i + 1) * TABLE_BYTES;
-        if gftbls.len() >= need {
-            (nibble_kernels().update)(gftbls, k, vec_i, data, coding);
-            return Ok(());
-        }
+    if rows == 0 {
+        return Ok(());
     }
-    SCALAR_CENSUS_BYTES.fetch_add(len as u64, Ordering::Relaxed);
-    for (l, out) in coding.iter_mut().enumerate() {
-        let tbl = tbl_at(gftbls, l * k + vec_i)?;
-        for (d, &s) in out[..len].iter_mut().zip(&data[..len]) {
-            *d ^= table_mul(tbl, s);
-        }
+    // The last row's table is the furthest one read.
+    tbl_at(gftbls, (rows - 1) * k + vec_i)?;
+    let update = nibble_kernels().update;
+    if coding.iter().all(|c| c.len() == len) {
+        update(gftbls, k, vec_i, &data[..len], coding);
+    } else {
+        update(gftbls, k, vec_i, &data[..len], &mut trim_mut(coding, len));
     }
     Ok(())
 }
@@ -304,19 +304,13 @@ pub fn gf_vect_dot_prod(
             got: gftbls.len() / TABLE_BYTES,
         });
     }
-    if dest.len() == len && src.iter().all(|s| s.len() == len) {
-        let mut out = [&mut dest[..len]];
-        (nibble_kernels().encode)(&gftbls[..vlen * TABLE_BYTES], src, &mut out);
-        return Ok(());
-    }
-    SCALAR_CENSUS_BYTES.fetch_add((vlen * len) as u64, Ordering::Relaxed);
-    let dest = &mut dest[..len];
-    dest.fill(0);
-    for (j, s) in src.iter().enumerate() {
-        let tbl = tbl_at(gftbls, j)?;
-        for (d, &v) in dest.iter_mut().zip(&s[..len]) {
-            *d ^= table_mul(tbl, v);
-        }
+    let encode = nibble_kernels().encode;
+    let tables = &gftbls[..vlen * TABLE_BYTES];
+    let mut out = [&mut dest[..len]];
+    if src.iter().all(|s| s.len() == len) {
+        encode(tables, src, &mut out);
+    } else {
+        encode(tables, &trim(src, len), &mut out);
     }
     Ok(())
 }
@@ -345,16 +339,8 @@ pub fn gf_vect_mad(
         });
     }
     let tbl = tbl_at(gftbls, vec_i)?;
-    // Exact-length buffers take the dispatched mad kernel (nibble tables by
-    // this API's contract, so the nibble set — never GFNI's affine format).
-    if src.len() == len && dest.len() == len {
-        (nibble_kernels().mad)(tbl, src, dest);
-        return Ok(());
-    }
-    SCALAR_CENSUS_BYTES.fetch_add(len as u64, Ordering::Relaxed);
-    for (d, &s) in dest[..len].iter_mut().zip(&src[..len]) {
-        *d ^= table_mul(tbl, s);
-    }
+    // Nibble tables by this API's contract, so the nibble set, never GFNI.
+    (nibble_kernels().mad)(tbl, &src[..len], &mut dest[..len]);
     Ok(())
 }
 
@@ -377,17 +363,9 @@ pub fn gf_vect_mul(len: usize, gftbl: &[u8], src: &[u8], dest: &mut [u8]) -> Res
             got: src.len().min(dest.len()),
         });
     }
+    // One row, one source is exactly overwrite-with-product.
     let tbl = tbl_at(gftbl, 0)?;
-    // Exact-length buffers take the dispatched encode kernel: one row, one
-    // source is exactly overwrite-with-product.
-    if src.len() == len && dest.len() == len {
-        (nibble_kernels().encode)(&gftbl[..TABLE_BYTES], &[src], &mut [dest]);
-        return Ok(());
-    }
-    SCALAR_CENSUS_BYTES.fetch_add(len as u64, Ordering::Relaxed);
-    for (d, &s) in dest[..len].iter_mut().zip(&src[..len]) {
-        *d = table_mul(tbl, s);
-    }
+    (nibble_kernels().encode)(tbl, &[&src[..len]], &mut [&mut dest[..len]]);
     Ok(())
 }
 
