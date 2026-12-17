@@ -795,21 +795,20 @@ pub(crate) mod imp {
             }
             return;
         }
-        // Wide-k path: R >= 5 takes single-chunk groups of up to 8 (one
-        // source pass for p <= 8 — reads halved vs 4+4 grouping); R <= 4
-        // takes the double-chunk variant (broadcasts per byte halved).
+        // Wide-k path: groups of up to SIX rows, the widest double-chunk shape
+        // that fits 16 ymm (12 accumulators + 2 sources + 1 matrix + 1
+        // scratch). Eight rows therefore run 6 + 2, not 8 single-chunk: a
+        // matrix broadcast that serves one chunk is a third of the work.
         let mut row = 0usize;
         while row < out.len() {
-            let g = (out.len() - row).min(8);
+            let g = (out.len() - row).min(6);
             let tb = &gftbls[row * k * 8..(row + g) * k * 8];
             let group = &mut out[row..row + g];
             // SAFETY: see the wrapper doc above.
             unsafe {
                 match g {
-                    8 => encode_group_gfni::<8, 1>(tb, data, group),
-                    7 => encode_group_gfni::<7, 1>(tb, data, group),
-                    6 => encode_group_gfni::<6, 1>(tb, data, group),
-                    5 => encode_group_gfni::<5, 1>(tb, data, group),
+                    6 => encode_group_gfni::<6, 2>(tb, data, group),
+                    5 => encode_group_gfni::<5, 2>(tb, data, group),
                     4 => encode_group_gfni::<4, 2>(tb, data, group),
                     3 => encode_group_gfni::<3, 2>(tb, data, group),
                     2 => encode_group_gfni::<2, 4>(tb, data, group),
