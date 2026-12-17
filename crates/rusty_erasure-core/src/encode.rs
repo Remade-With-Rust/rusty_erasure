@@ -35,6 +35,8 @@ pub struct DecodePlan {
 #[derive(Debug, Clone)]
 pub struct Coder {
     matrix: Matrix,
+    /// Top block is the identity (see [`Coder::decode_rows`]).
+    systematic: bool,
     /// Expanded tables for the parity rows: `p * k * 32` bytes, row-major —
     /// table for (parity row `l`, source `j`) at `(l*k + j) * 32`.
     gftbls: Vec<u8>,
@@ -88,6 +90,7 @@ impl Coder {
         }
         let gftbls = (kernels.init)(matrix.parity_bytes());
         Ok(Self {
+            systematic: matrix.is_systematic(),
             matrix,
             gftbls,
             kernels,
@@ -223,6 +226,105 @@ impl Coder {
         Ok(true)
     }
 
+    /// One row of `k` coefficients per `rebuild` target, over `survivors` (`k`
+    /// shard indices in increasing order).
+    ///
+    /// With a systematic matrix the surviving data shards are already solved,
+    /// so only the lost data shards are unknown: with `e` of them, the system
+    /// is the `e x e` block of the surviving parity rows at the lost columns,
+    /// not `k x k`. Both routes compute the same thing, since an inverse is
+    /// unique, and both report a singular system (the two determinants differ
+    /// only in sign, which GF(2^8) does not have).
+    fn decode_rows(&self, survivors: &[usize], rebuild: &[usize]) -> Result<Vec<u8>, MatrixError> {
+        if !self.systematic {
+            return self.decode_rows_general(survivors, rebuild);
+        }
+        let k = self.k();
+        // Survivors are sorted: `have` data shards, then `e` parity shards.
+        let have = survivors.partition_point(|&i| i < k);
+        let (data, par) = survivors.split_at(have);
+        let e = par.len();
+        let mut lost = Vec::with_capacity(e);
+        let mut d = data.iter().copied().peekable();
+        for j in 0..k {
+            if d.next_if_eq(&j).is_none() {
+                lost.push(j);
+            }
+        }
+
+        // One scratch: `solved[a]` is lost[a] as a row over the survivors,
+        // then the system, its inverse, and one row of known coefficients.
+        let mut scratch = vec![0u8; e * k + 2 * e * e + have];
+        let (solved, rest) = scratch.split_at_mut(e * k);
+        if e > 0 {
+            let (s, rest) = rest.split_at_mut(e * e);
+            let (inv, known) = rest.split_at_mut(e * e);
+            for (row, &p) in s.chunks_exact_mut(e).zip(par) {
+                let m = self.matrix.row(p);
+                for (c, &j) in row.iter_mut().zip(&lost) {
+                    *c = m[j];
+                }
+            }
+            crate::matrix::invert_gauss_jordan(s, inv, e)?;
+            // The surviving parity rows, restricted to the surviving data.
+            for (i, &p) in par.iter().enumerate() {
+                let m = self.matrix.row(p);
+                for (c, &j) in known.iter_mut().zip(data) {
+                    *c = m[j];
+                }
+                for (row, w) in solved.chunks_exact_mut(k).zip(inv.chunks_exact(e)) {
+                    crate::gf::add_scaled(&mut row[..have], known, w[i]);
+                    row[have + i] = w[i];
+                }
+            }
+        }
+
+        let mut coeffs = vec![0u8; rebuild.len() * k];
+        for (row, &x) in coeffs.chunks_exact_mut(k).zip(rebuild) {
+            if x >= k {
+                // Parity: its row over the data, lost shards substituted.
+                let m = self.matrix.row(x);
+                for (c, &j) in row.iter_mut().zip(data) {
+                    *c = m[j];
+                }
+                for (a, &j) in lost.iter().enumerate() {
+                    crate::gf::add_scaled(row, &solved[a * k..(a + 1) * k], m[j]);
+                }
+            } else if let Ok(a) = lost.binary_search(&x) {
+                row.copy_from_slice(&solved[a * k..(a + 1) * k]);
+            } else {
+                // A data shard that is present: every present data shard is a
+                // survivor, so it is a plain copy.
+                let t = data.binary_search(&x).expect("present data survives");
+                row[t] = 1;
+            }
+        }
+        Ok(coeffs)
+    }
+
+    /// [`Coder::decode_rows`] for an arbitrary matrix: invert all `k`
+    /// survivor rows. Also the oracle the systematic route is tested against.
+    fn decode_rows_general(
+        &self,
+        survivors: &[usize],
+        rebuild: &[usize],
+    ) -> Result<Vec<u8>, MatrixError> {
+        let k = self.k();
+        // d maps survivor shard values back to the original sources.
+        let d = self.matrix.select_rows(survivors)?.invert()?;
+        let mut coeffs = vec![0u8; rebuild.len() * k];
+        for (row, &x) in coeffs.chunks_exact_mut(k).zip(rebuild) {
+            if x < k {
+                row.copy_from_slice(d.row(x));
+            } else {
+                for (j, &c) in self.matrix.row(x).iter().enumerate() {
+                    crate::gf::add_scaled(row, d.row(j), c);
+                }
+            }
+        }
+        Ok(coeffs)
+    }
+
     /// Prepare a reusable decode plan for one loss pattern: which shards are
     /// present (`present[i]`), and which indices to rebuild. The expensive,
     /// data-independent work — survivor selection, submatrix inversion,
@@ -265,28 +367,7 @@ impl Coder {
                 p: self.p(),
             });
         }
-        let b = self.matrix.select_rows(&survivors)?;
-        let d = b.invert()?;
-        let mut coeffs = vec![0u8; rebuild.len() * k];
-        for (r, &x) in rebuild.iter().enumerate() {
-            let row = &mut coeffs[r * k..(r + 1) * k];
-            if x < k {
-                for (t, c) in row.iter_mut().enumerate() {
-                    *c = d.get(x, t).expect("in range");
-                }
-            } else {
-                for (t, c) in row.iter_mut().enumerate() {
-                    let mut s = 0u8;
-                    for j in 0..k {
-                        s ^= crate::gf::mul(
-                            self.matrix.get(x, j).expect("in range"),
-                            d.get(j, t).expect("in range"),
-                        );
-                    }
-                    *c = s;
-                }
-            }
-        }
+        let coeffs = self.decode_rows(&survivors, rebuild)?;
         Ok(DecodePlan {
             gftbls: (self.kernels.init)(&coeffs),
             survivors,
@@ -430,11 +511,6 @@ impl Coder {
             }
         }
 
-        // Decode matrix: invert the survivors' rows. d maps survivor shard
-        // values back to the original sources.
-        let b = self.matrix.select_rows(&survivors)?;
-        let d = b.invert()?;
-
         let src: Vec<&[u8]> = survivors
             .iter()
             .map(|&i| shards[i].expect("survivor is present"))
@@ -443,31 +519,67 @@ impl Coder {
         // One decode-coefficient row per rebuild target, expanded together so
         // a SINGLE kernels.encode call (with its row fusion) rebuilds all of
         // them in one walk over the survivors.
-        let mut coeffs = vec![0u8; rebuild.len() * k];
-        for (r, &x) in rebuild.iter().enumerate() {
-            let row = &mut coeffs[r * k..(r + 1) * k];
-            if x < k {
-                // Missing source: row x of the inverse maps survivors -> source x.
-                for (t, c) in row.iter_mut().enumerate() {
-                    *c = d.get(x, t).expect("in range");
-                }
-            } else {
-                // Missing parity: compose the parity row with the inverse so a
-                // single pass over the survivors rebuilds it directly.
-                for (t, c) in row.iter_mut().enumerate() {
-                    let mut s = 0u8;
-                    for j in 0..k {
-                        s ^= crate::gf::mul(
-                            self.matrix.get(x, j).expect("in range"),
-                            d.get(j, t).expect("in range"),
-                        );
-                    }
-                    *c = s;
-                }
-            }
-        }
+        let coeffs = self.decode_rows(&survivors, rebuild)?;
         let gftbls = (self.kernels.init)(&coeffs);
         (self.kernels.encode)(&gftbls, &src, out);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The reduced solve must equal full inversion for EVERY survivor set and
+    /// every rebuild target, singular systems included.
+    #[test]
+    fn systematic_decode_rows_match_full_inversion() {
+        let mut singular = 0usize;
+        for (k, p) in [(1, 1), (1, 3), (2, 2), (3, 3), (4, 2), (5, 4), (6, 3)] {
+            let n = k + p;
+            // An all-equal parity block makes most multi-loss systems singular.
+            let mut degenerate = Matrix::cauchy(k, p).expect("dims").as_bytes().to_vec();
+            degenerate[k * k..].fill(1);
+            for m in [
+                Matrix::cauchy(k, p).expect("dims"),
+                Matrix::reed_solomon(k, p).expect("dims"),
+                Matrix::from_bytes(n, k, degenerate).expect("dims"),
+            ] {
+                let c = Coder::new(m).expect("coder");
+                assert!(c.systematic);
+                let all: Vec<usize> = (0..n).collect();
+                for mask in 0u32..1 << n {
+                    if mask.count_ones() as usize != k {
+                        continue;
+                    }
+                    let s: Vec<usize> = (0..n).filter(|i| mask >> i & 1 == 1).collect();
+                    // Present data shards always survive first; a set that
+                    // skips one is not reachable for targets it skips, but it
+                    // is still a valid "lost" set, which is what is tested.
+                    let fast = c.decode_rows(&s, &all);
+                    singular += usize::from(fast.is_err());
+                    assert_eq!(fast, c.decode_rows_general(&s, &all), "k={k} p={p} {s:?}");
+                }
+            }
+        }
+        assert!(singular > 0, "the singular path was never exercised");
+    }
+
+    /// A non-systematic matrix must take the general route and still recover.
+    #[test]
+    fn non_systematic_matrix_recovers() {
+        let top = Matrix::cauchy(3, 3).expect("dims");
+        let rows: Vec<u8> = top.as_bytes()[9..]
+            .iter()
+            .chain(&top.as_bytes()[..9])
+            .copied()
+            .collect();
+        let c = Coder::new(Matrix::from_bytes(6, 3, rows).expect("dims")).expect("coder");
+        assert!(!c.systematic);
+        let s = [0usize, 2, 4];
+        assert_eq!(
+            c.decode_rows(&s, &[1, 5]),
+            c.decode_rows_general(&s, &[1, 5])
+        );
     }
 }

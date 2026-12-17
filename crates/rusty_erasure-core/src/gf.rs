@@ -73,6 +73,20 @@ pub const fn inv(a: u8) -> u8 {
     EXP[255 - LOG[a as usize] as usize]
 }
 
+/// `dst ^= f * src`, element-wise: the row operation of elimination and of
+/// matrix products. `f`'s log is looked up once, not per element.
+pub(crate) fn add_scaled(dst: &mut [u8], src: &[u8], f: u8) {
+    if f == 0 {
+        return;
+    }
+    let lf = LOG[f as usize] as usize;
+    for (d, &x) in dst.iter_mut().zip(src) {
+        if x != 0 {
+            *d ^= EXP[lf + LOG[x as usize] as usize];
+        }
+    }
+}
+
 /// Table-free multiply: carry-less shift-and-XOR reduced by the polynomial.
 ///
 /// The independent slow twin of [`mul`], kept forever as an in-crate oracle
