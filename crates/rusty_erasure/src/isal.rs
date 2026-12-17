@@ -19,7 +19,7 @@ use rusty_erasure_core::error::{CodeError, MatrixError};
 use rusty_erasure_core::kernel::Kernels;
 use rusty_erasure_core::kernel::SCALAR_CENSUS_BYTES;
 use rusty_erasure_core::matrix::invert_gauss_jordan;
-use rusty_erasure_core::tables::{TABLE_BYTES, mul_table32, table_mul};
+use rusty_erasure_core::tables::{TABLE_BYTES, nibble_table, table_mul};
 use rusty_erasure_core::{gf, matrix};
 
 /// The best kernel set consuming ISA-L NIBBLE-format tables — never GFNI,
@@ -131,10 +131,13 @@ pub fn ec_init_tables(k: usize, rows: usize, a: &[u8], gftbls: &mut [u8]) -> Res
             got: gftbls.len(),
         });
     }
-    let mut tbl = [0u8; TABLE_BYTES];
-    for (i, &c) in a[..coeffs].iter().enumerate() {
-        mul_table32(c, &mut tbl);
-        gftbls[i * TABLE_BYTES..(i + 1) * TABLE_BYTES].copy_from_slice(&tbl);
+    for (t, &c) in gftbls
+        .as_chunks_mut::<TABLE_BYTES>()
+        .0
+        .iter_mut()
+        .zip(&a[..coeffs])
+    {
+        *t = nibble_table(c);
     }
     Ok(())
 }

@@ -53,9 +53,7 @@ impl Matrix {
             return Err(MatrixError::VandermondeUnsafe { k, p });
         }
         let mut data = vec![0u8; m * k];
-        for i in 0..k {
-            data[k * i + i] = 1;
-        }
+        data.iter_mut().step_by(k + 1).take(k).for_each(|d| *d = 1);
         let mut row_gen: u8 = 1;
         for i in k..m {
             let mut coeff: u8 = 1;
@@ -80,14 +78,10 @@ impl Matrix {
         check_dims(k, p)?;
         let m = k + p;
         let mut data = vec![0u8; m * k];
-        for i in 0..k {
-            data[k * i + i] = 1;
-        }
-        for i in k..m {
-            for j in 0..k {
-                // i >= k > j, so i ^ j is never zero and inv() never sees 0.
-                data[k * i + j] = gf::inv((i ^ j) as u8);
-            }
+        data.iter_mut().step_by(k + 1).take(k).for_each(|d| *d = 1);
+        for (row, i) in data[k * k..].chunks_exact_mut(k).zip(k..) {
+            // i >= k > j, so i ^ j is never zero.
+            gf::cauchy_row(row, i as u8);
         }
         Ok(Self {
             rows: m,
