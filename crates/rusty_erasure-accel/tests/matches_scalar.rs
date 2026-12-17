@@ -291,3 +291,93 @@ fn census_counts_accel_bytes() {
     let after = simd.census.load(core::sync::atomic::Ordering::Relaxed);
     assert!(after >= before + 200, "census must count source bytes");
 }
+
+/// Every length from 0 to 200 at every tail shape, with guard bytes around
+/// each output and deliberately misaligned buffers. The overlapped and
+/// gathered tails write windows computed from the END of the shard, so an
+/// off-by-one there lands outside it: the guards see what a plain equality
+/// check on the shard itself cannot.
+fn check_dense_lengths(level: Level) {
+    const GUARD: usize = 40;
+    let Some(simd) = level_or_skip(level) else {
+        return;
+    };
+    let scalar = Kernels::scalar();
+    let mut rng = Rng(0x7A11_5EED ^ level as u64);
+    let shapes: &[(usize, usize)] = &[
+        (1, 1),
+        (2, 2),
+        (3, 2),
+        (4, 2),
+        (4, 3),
+        (5, 1),
+        (6, 2),
+        (7, 3),
+        (10, 4),
+        (5, 5),
+        (5, 6),
+        (5, 7),
+        (5, 8),
+        (5, 13),
+    ];
+    for len in 0..=200usize {
+        for &(k, rows) in shapes {
+            let coeffs = rng.bytes(rows * k);
+            let (sg, vg) = ((scalar.init)(&coeffs), (simd.init)(&coeffs));
+            let data: Vec<Vec<u8>> = (0..k).map(|j| rng.bytes(len + j % 7)).collect();
+            let refs: Vec<&[u8]> = data.iter().enumerate().map(|(j, d)| &d[j % 7..]).collect();
+            let mut want = vec![vec![0u8; len]; rows];
+            {
+                let mut o: Vec<&mut [u8]> = want.iter_mut().map(|x| &mut x[..]).collect();
+                (scalar.encode)(&sg, &refs, &mut o);
+            }
+            let mut got = vec![vec![0xA5u8; len + 2 * GUARD]; rows];
+            {
+                let mut o: Vec<&mut [u8]> =
+                    got.iter_mut().map(|x| &mut x[GUARD..GUARD + len]).collect();
+                (simd.encode)(&vg, &refs, &mut o);
+            }
+            for (r, (w, g)) in want.iter().zip(&got).enumerate() {
+                let at = format!("{level:?} k={k} rows={rows} len={len} row={r}");
+                assert_eq!(&g[GUARD..GUARD + len], &w[..], "encode {at}");
+                assert!(g[..GUARD].iter().all(|&b| b == 0xA5), "underrun {at}");
+                assert!(g[GUARD + len..].iter().all(|&b| b == 0xA5), "overrun {at}");
+            }
+
+            // The fold-in path: update on top of that parity, then mad on row 0.
+            let src = rng.bytes(len);
+            {
+                let mut o: Vec<&mut [u8]> = want.iter_mut().map(|x| &mut x[..]).collect();
+                (scalar.update)(&sg, k, k - 1, &src, &mut o);
+                (scalar.mad)(&sg[..scalar.table_bytes], &src, o[0]);
+            }
+            {
+                let mut o: Vec<&mut [u8]> =
+                    got.iter_mut().map(|x| &mut x[GUARD..GUARD + len]).collect();
+                (simd.update)(&vg, k, k - 1, &src, &mut o);
+                (simd.mad)(&vg[..simd.table_bytes], &src, o[0]);
+            }
+            for (r, (w, g)) in want.iter().zip(&got).enumerate() {
+                let at = format!("{level:?} k={k} rows={rows} len={len} row={r}");
+                assert_eq!(&g[GUARD..GUARD + len], &w[..], "update {at}");
+                assert!(g[..GUARD].iter().all(|&b| b == 0xA5), "underrun {at}");
+                assert!(g[GUARD + len..].iter().all(|&b| b == 0xA5), "overrun {at}");
+            }
+        }
+    }
+}
+
+#[test]
+fn ssse3_dense_lengths_match_scalar() {
+    check_dense_lengths(Level::Ssse3);
+}
+
+#[test]
+fn avx2_dense_lengths_match_scalar() {
+    check_dense_lengths(Level::Avx2);
+}
+
+#[test]
+fn gfni_dense_lengths_match_scalar() {
+    check_dense_lengths(Level::Gfni);
+}

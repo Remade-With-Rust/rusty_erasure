@@ -580,41 +580,142 @@ pub(crate) mod imp {
         }
     }
 
-    /// Encode a group of `R` rows fused, one `GF2P8AFFINEQB` per (source,
-    /// row) per 32-byte step.
+    /// One fused GFNI encode step: `C` 32-byte chunks at offset `at` for `R`
+    /// rows, every (row, source) matrix broadcast once and shared by all `C`
+    /// chunks. Register budget: `R*C` accumulators + `C` sources + 1 matrix
+    /// (+1 scratch) must stay within 16 ymm — callers pick `(R, C)` from
+    /// (1..=2, 4), (3..=6, 2) and (_, 1).
+    ///
+    /// The tables are read through a raw pointer on purpose: indexing the
+    /// slice here put a bounds check and an overflow check on EVERY
+    /// (row, source) pair, 72 of the 97 instructions per iteration at R = 8
+    /// (LEDGER 2026-12-17).
+    ///
+    /// # Safety
+    /// GFNI+AVX2 enabled in the caller (this is inlined into it); `tp` is valid
+    /// for `R * data.len()` 8-byte tables with rows `data.len()` apart; every
+    /// source and every `ops[r]` is valid for `at + 32 * C` bytes.
+    #[inline(always)]
+    #[allow(clippy::needless_range_loop)] // see encode_group_avx2
+    unsafe fn gfni_step<const R: usize, const C: usize>(
+        tp: *const u8,
+        data: &[&[u8]],
+        ops: &[*mut u8; R],
+        at: usize,
+    ) {
+        // Cannot wrap: the wrapper asserted `R * k * 8 <= gftbls.len()`.
+        let row_stride = data.len().wrapping_mul(8);
+        // SAFETY: bounds are this function's contract; see above.
+        unsafe {
+            // The first source WRITES the accumulators instead of XORing into
+            // zeros: `2 * R * C` instructions per step saved.
+            let mut acc = [[_mm256_setzero_si256(); C]; R];
+            let (first, rest) = data.split_first().expect("k >= 1 checked by the wrapper");
+            let mut s = [_mm256_setzero_si256(); C];
+            for c in 0..C {
+                s[c] = _mm256_loadu_si256(first.as_ptr().add(at + 32 * c) as *const __m256i);
+            }
+            for r in 0..R {
+                let m = tp.add(row_stride.wrapping_mul(r)) as *const i64;
+                let a = _mm256_set1_epi64x(m.read_unaligned());
+                for c in 0..C {
+                    acc[r][c] = _mm256_gf2p8affine_epi64_epi8::<0>(s[c], a);
+                }
+            }
+            let mut t = tp;
+            for src in rest {
+                t = t.add(8);
+                let sp = src.as_ptr().add(at);
+                for c in 0..C {
+                    s[c] = _mm256_loadu_si256(sp.add(32 * c) as *const __m256i);
+                }
+                for r in 0..R {
+                    let m = t.add(row_stride.wrapping_mul(r)) as *const i64;
+                    let a = _mm256_set1_epi64x(m.read_unaligned());
+                    for c in 0..C {
+                        acc[r][c] = _mm256_xor_si256(
+                            acc[r][c],
+                            _mm256_gf2p8affine_epi64_epi8::<0>(s[c], a),
+                        );
+                    }
+                }
+            }
+            for r in 0..R {
+                for c in 0..C {
+                    _mm256_storeu_si256(ops[r].add(at + 32 * c) as *mut __m256i, acc[r][c]);
+                }
+            }
+        }
+    }
+
+    /// Encode a group of `R` rows fused, `C` 32-byte chunks per iteration.
     ///
     /// # Safety
     /// Caller guarantees GFNI+AVX2, `out.len() == R`, equal slice lengths,
     /// and `R * k` 8-byte tables in `gftbls`.
     #[target_feature(enable = "gfni,avx2")]
-    #[allow(clippy::needless_range_loop)] // see encode_group_avx2
-    unsafe fn encode_group_gfni<const R: usize>(
+    unsafe fn encode_group_gfni<const R: usize, const C: usize>(
         gftbls: &[u8],
         data: &[&[u8]],
         out: &mut [&mut [u8]],
     ) {
-        let k = data.len();
         let len = out[0].len();
+        let ops: [*mut u8; R] = core::array::from_fn(|r| out[r].as_mut_ptr());
+        let tp = gftbls.as_ptr();
         let mut i = 0usize;
-        while i + 32 <= len {
-            let mut acc = [_mm256_setzero_si256(); R];
-            for (j, src) in data.iter().enumerate() {
-                // SAFETY: i + 32 <= len == src.len() (asserted by the wrapper).
-                let s = unsafe { _mm256_loadu_si256(src.as_ptr().add(i) as *const __m256i) };
-                for r in 0..R {
-                    let a = _mm256_set1_epi64x(affine_at(gftbls, r * k + j) as i64);
-                    acc[r] = _mm256_xor_si256(acc[r], _mm256_gf2p8affine_epi64_epi8::<0>(s, a));
-                }
+        // SAFETY: every step stays at or below `len`, which the wrapper
+        // asserted equals every slice's length; tables asserted likewise.
+        unsafe {
+            while i + 32 * C <= len {
+                gfni_step::<R, C>(tp, data, &ops, i);
+                i += 32 * C;
             }
-            for r in 0..R {
-                // SAFETY: i + 32 <= len == out[r].len() (asserted).
-                unsafe {
-                    _mm256_storeu_si256(out[r].as_mut_ptr().add(i) as *mut __m256i, acc[r]);
-                }
+            while i + 32 <= len {
+                gfni_step::<R, 1>(tp, data, &ops, i);
+                i += 32;
             }
-            i += 32;
         }
         encode_tail_gfni(gftbls, data, out, i);
+    }
+
+    /// One step of the register lane: `C` chunks at offset `at`, matrices and
+    /// pointers already in registers. 8 matrices + 4 accumulators + 1 source
+    /// + 1 scratch = 14 ymm at `(K, R, C) = (4, 2, 2)`.
+    ///
+    /// # Safety
+    /// GFNI+AVX2 enabled in the caller; every pointer valid for
+    /// `at + 32 * C` bytes; `K >= 1`.
+    #[inline(always)]
+    #[allow(clippy::needless_range_loop)] // see encode_group_avx2
+    unsafe fn gfni_reg_step<const K: usize, const R: usize, const C: usize>(
+        mats: &[[__m256i; K]; R],
+        srcs: &[*const u8; K],
+        ops: &[*mut u8; R],
+        at: usize,
+    ) {
+        // SAFETY: bounds are this function's contract.
+        unsafe {
+            for c in 0..C {
+                let o = at + 32 * c;
+                let s = _mm256_loadu_si256(srcs[0].add(o) as *const __m256i);
+                let mut acc = [_mm256_setzero_si256(); R];
+                for r in 0..R {
+                    acc[r] = _mm256_gf2p8affine_epi64_epi8::<0>(s, mats[r][0]);
+                }
+                for j in 1..K {
+                    let s = _mm256_loadu_si256(srcs[j].add(o) as *const __m256i);
+                    for r in 0..R {
+                        acc[r] = _mm256_xor_si256(
+                            acc[r],
+                            _mm256_gf2p8affine_epi64_epi8::<0>(s, mats[r][j]),
+                        );
+                    }
+                }
+                for r in 0..R {
+                    _mm256_storeu_si256(ops[r].add(o) as *mut __m256i, acc[r]);
+                }
+            }
+        }
     }
 
     /// Register-resident small-stripe variant: `K` and `R` monomorphized
@@ -626,39 +727,35 @@ pub(crate) mod imp {
     /// Caller guarantees GFNI+AVX2, `data.len() == K`, `out.len() == R`,
     /// equal slice lengths, and `R * K` 8-byte tables in `gftbls`.
     #[target_feature(enable = "gfni,avx2")]
+    #[allow(clippy::needless_range_loop)] // see encode_group_avx2
     unsafe fn encode_group_gfni_reg<const K: usize, const R: usize>(
         gftbls: &[u8],
         data: &[&[u8]],
         out: &mut [&mut [u8]],
     ) {
         let len = out[0].len();
-        let srcs: &[&[u8]; K] = data.try_into().expect("caller guarantees data.len() == K");
-        let mut mats = [_mm256_setzero_si256(); 8];
+        // Pointers live in registers too: reloading them from the slice
+        // headers was 6 of the 33 instructions per 32 bytes at (4, 2).
+        let srcs: [*const u8; K] = core::array::from_fn(|j| data[j].as_ptr());
+        let ops: [*mut u8; R] = core::array::from_fn(|r| out[r].as_mut_ptr());
+        let mut mats = [[_mm256_setzero_si256(); K]; R];
         for r in 0..R {
             for j in 0..K {
-                mats[r * K + j] = _mm256_set1_epi64x(affine_at(gftbls, r * K + j) as i64);
+                mats[r][j] = _mm256_set1_epi64x(affine_at(gftbls, r * K + j) as i64);
             }
         }
         let mut i = 0usize;
-        while i + 32 <= len {
-            let mut acc = [_mm256_setzero_si256(); R];
-            for (j, src) in srcs.iter().enumerate() {
-                // SAFETY: i + 32 <= len == src.len() (asserted by the wrapper).
-                let s = unsafe { _mm256_loadu_si256(src.as_ptr().add(i) as *const __m256i) };
-                for r in 0..R {
-                    acc[r] = _mm256_xor_si256(
-                        acc[r],
-                        _mm256_gf2p8affine_epi64_epi8::<0>(s, mats[r * K + j]),
-                    );
-                }
+        // SAFETY: each step stays at or below `len`, which the wrapper
+        // asserted equals every slice's length.
+        unsafe {
+            while i + 64 <= len {
+                gfni_reg_step::<K, R, 2>(&mats, &srcs, &ops, i);
+                i += 64;
             }
-            for r in 0..R {
-                // SAFETY: i + 32 <= len == out[r].len() (asserted).
-                unsafe {
-                    _mm256_storeu_si256(out[r].as_mut_ptr().add(i) as *mut __m256i, acc[r]);
-                }
+            if i + 32 <= len {
+                gfni_reg_step::<K, R, 1>(&mats, &srcs, &ops, i);
+                i += 32;
             }
-            i += 32;
         }
         encode_tail_gfni(gftbls, data, out, i);
     }
@@ -666,175 +763,14 @@ pub(crate) mod imp {
     /// Safe wrapper. SAFETY invariant: this fn pointer is only handed out by
     /// `kernels_at` after gfni+avx2 detection, and `check_encode` re-validated
     /// every slice length.
-    /// Double-chunk variant for the reload path (k > 4, R <= 4): 64 bytes per
-    /// iteration, each per-(row,source) matrix broadcast serves BOTH chunks —
-    /// broadcasts per byte halved (the wide-k mechanism the full benchmark
-    /// named), plus doubled ILP on the affine port.
-    ///
-    /// # Safety
-    /// Caller guarantees GFNI+AVX2, `out.len() == R <= 4`, equal slice
-    /// lengths, `R * k` tables (re-asserted by the wrapper).
-    #[target_feature(enable = "gfni,avx2")]
-    #[allow(clippy::needless_range_loop)] // see encode_group_avx2
-    unsafe fn encode_group_gfni2<const R: usize>(
-        gftbls: &[u8],
-        data: &[&[u8]],
-        out: &mut [&mut [u8]],
-    ) {
-        let k = data.len();
-        let len = out[0].len();
-        let mut i = 0usize;
-        while i + 64 <= len {
-            let mut acc0 = [_mm256_setzero_si256(); R];
-            let mut acc1 = [_mm256_setzero_si256(); R];
-            for (j, src) in data.iter().enumerate() {
-                // SAFETY: i + 64 <= len == src.len() (asserted by the wrapper).
-                let (s0, s1) = unsafe {
-                    (
-                        _mm256_loadu_si256(src.as_ptr().add(i) as *const __m256i),
-                        _mm256_loadu_si256(src.as_ptr().add(i + 32) as *const __m256i),
-                    )
-                };
-                for r in 0..R {
-                    let a = _mm256_set1_epi64x(affine_at(gftbls, r * k + j) as i64);
-                    acc0[r] = _mm256_xor_si256(acc0[r], _mm256_gf2p8affine_epi64_epi8::<0>(s0, a));
-                    acc1[r] = _mm256_xor_si256(acc1[r], _mm256_gf2p8affine_epi64_epi8::<0>(s1, a));
-                }
-            }
-            for r in 0..R {
-                // SAFETY: i + 64 <= len == out[r].len() (asserted).
-                unsafe {
-                    _mm256_storeu_si256(out[r].as_mut_ptr().add(i) as *mut __m256i, acc0[r]);
-                    _mm256_storeu_si256(out[r].as_mut_ptr().add(i + 32) as *mut __m256i, acc1[r]);
-                }
-            }
-            i += 64;
-        }
-        if i + 32 <= len {
-            let mut acc = [_mm256_setzero_si256(); R];
-            for (j, src) in data.iter().enumerate() {
-                // SAFETY: i + 32 <= len == src.len() (asserted).
-                let s = unsafe { _mm256_loadu_si256(src.as_ptr().add(i) as *const __m256i) };
-                for r in 0..R {
-                    let a = _mm256_set1_epi64x(affine_at(gftbls, r * k + j) as i64);
-                    acc[r] = _mm256_xor_si256(acc[r], _mm256_gf2p8affine_epi64_epi8::<0>(s, a));
-                }
-            }
-            for r in 0..R {
-                // SAFETY: i + 32 <= len == out[r].len() (asserted).
-                unsafe {
-                    _mm256_storeu_si256(out[r].as_mut_ptr().add(i) as *mut __m256i, acc[r]);
-                }
-            }
-            i += 32;
-        }
-        encode_tail_gfni(gftbls, data, out, i);
-    }
-
-    /// Quad-chunk variant for the reload path (k > 4, R <= 2): 128 bytes per
-    /// iteration, each matrix broadcast serves FOUR chunks — the recovery-
-    /// shape lane (e <= 2 rebuilds and p <= 2 encodes). 8 accs + 4 srcs +
-    /// 1 matrix = 13 ymm live.
-    ///
-    /// # Safety
-    /// Caller guarantees GFNI+AVX2, `out.len() == R <= 2`, equal slice
-    /// lengths, `R * k` tables (re-asserted by the wrapper).
-    #[target_feature(enable = "gfni,avx2")]
-    #[allow(clippy::needless_range_loop)] // see encode_group_avx2
-    unsafe fn encode_group_gfni4<const R: usize>(
-        gftbls: &[u8],
-        data: &[&[u8]],
-        out: &mut [&mut [u8]],
-    ) {
-        let k = data.len();
-        let len = out[0].len();
-        let mut i = 0usize;
-        while i + 128 <= len {
-            let mut acc0 = [_mm256_setzero_si256(); R];
-            let mut acc1 = [_mm256_setzero_si256(); R];
-            let mut acc2 = [_mm256_setzero_si256(); R];
-            let mut acc3 = [_mm256_setzero_si256(); R];
-            for (j, src) in data.iter().enumerate() {
-                // SAFETY: i + 128 <= len == src.len() (asserted by the wrapper).
-                let (s0, s1, s2, s3) = unsafe {
-                    let sp = src.as_ptr().add(i);
-                    (
-                        _mm256_loadu_si256(sp as *const __m256i),
-                        _mm256_loadu_si256(sp.add(32) as *const __m256i),
-                        _mm256_loadu_si256(sp.add(64) as *const __m256i),
-                        _mm256_loadu_si256(sp.add(96) as *const __m256i),
-                    )
-                };
-                for r in 0..R {
-                    let a = _mm256_set1_epi64x(affine_at(gftbls, r * k + j) as i64);
-                    acc0[r] = _mm256_xor_si256(acc0[r], _mm256_gf2p8affine_epi64_epi8::<0>(s0, a));
-                    acc1[r] = _mm256_xor_si256(acc1[r], _mm256_gf2p8affine_epi64_epi8::<0>(s1, a));
-                    acc2[r] = _mm256_xor_si256(acc2[r], _mm256_gf2p8affine_epi64_epi8::<0>(s2, a));
-                    acc3[r] = _mm256_xor_si256(acc3[r], _mm256_gf2p8affine_epi64_epi8::<0>(s3, a));
-                }
-            }
-            for r in 0..R {
-                // SAFETY: i + 128 <= len == out[r].len() (asserted).
-                unsafe {
-                    let op = out[r].as_mut_ptr().add(i);
-                    _mm256_storeu_si256(op as *mut __m256i, acc0[r]);
-                    _mm256_storeu_si256(op.add(32) as *mut __m256i, acc1[r]);
-                    _mm256_storeu_si256(op.add(64) as *mut __m256i, acc2[r]);
-                    _mm256_storeu_si256(op.add(96) as *mut __m256i, acc3[r]);
-                }
-            }
-            i += 128;
-        }
-        if i + 64 <= len {
-            let mut acc0 = [_mm256_setzero_si256(); R];
-            let mut acc1 = [_mm256_setzero_si256(); R];
-            for (j, src) in data.iter().enumerate() {
-                // SAFETY: i + 64 <= len == src.len() (asserted by the wrapper).
-                let (s0, s1) = unsafe {
-                    (
-                        _mm256_loadu_si256(src.as_ptr().add(i) as *const __m256i),
-                        _mm256_loadu_si256(src.as_ptr().add(i + 32) as *const __m256i),
-                    )
-                };
-                for r in 0..R {
-                    let a = _mm256_set1_epi64x(affine_at(gftbls, r * k + j) as i64);
-                    acc0[r] = _mm256_xor_si256(acc0[r], _mm256_gf2p8affine_epi64_epi8::<0>(s0, a));
-                    acc1[r] = _mm256_xor_si256(acc1[r], _mm256_gf2p8affine_epi64_epi8::<0>(s1, a));
-                }
-            }
-            for r in 0..R {
-                // SAFETY: i + 64 <= len == out[r].len() (asserted).
-                unsafe {
-                    _mm256_storeu_si256(out[r].as_mut_ptr().add(i) as *mut __m256i, acc0[r]);
-                    _mm256_storeu_si256(out[r].as_mut_ptr().add(i + 32) as *mut __m256i, acc1[r]);
-                }
-            }
-            i += 64;
-        }
-        if i + 32 <= len {
-            let mut acc = [_mm256_setzero_si256(); R];
-            for (j, src) in data.iter().enumerate() {
-                // SAFETY: i + 32 <= len == src.len() (asserted).
-                let s = unsafe { _mm256_loadu_si256(src.as_ptr().add(i) as *const __m256i) };
-                for r in 0..R {
-                    let a = _mm256_set1_epi64x(affine_at(gftbls, r * k + j) as i64);
-                    acc[r] = _mm256_xor_si256(acc[r], _mm256_gf2p8affine_epi64_epi8::<0>(s, a));
-                }
-            }
-            for r in 0..R {
-                // SAFETY: i + 32 <= len == out[r].len() (asserted).
-                unsafe {
-                    _mm256_storeu_si256(out[r].as_mut_ptr().add(i) as *mut __m256i, acc[r]);
-                }
-            }
-            i += 32;
-        }
-        encode_tail_gfni(gftbls, data, out, i);
-    }
-
     pub(crate) fn encode_gfni(gftbls: &[u8], data: &[&[u8]], out: &mut [&mut [u8]]) {
         let k = data.len();
-        check_encode(gftbls, data, out, tables::GFNI_TABLE_BYTES);
+        let len = check_encode(gftbls, data, out, tables::GFNI_TABLE_BYTES);
+        if k == 0 || len == 0 {
+            // An empty sum is zero; the steps below require a first source.
+            out.iter_mut().for_each(|o| o.fill(0));
+            return;
+        }
         // Small-k lane: registers hold all matrices (groups of 2 keep K*R <= 8).
         if (1..=4).contains(&k) {
             let mut row = 0usize;
@@ -870,14 +806,14 @@ pub(crate) mod imp {
             // SAFETY: see the wrapper doc above.
             unsafe {
                 match g {
-                    8 => encode_group_gfni::<8>(tb, data, group),
-                    7 => encode_group_gfni::<7>(tb, data, group),
-                    6 => encode_group_gfni::<6>(tb, data, group),
-                    5 => encode_group_gfni::<5>(tb, data, group),
-                    4 => encode_group_gfni2::<4>(tb, data, group),
-                    3 => encode_group_gfni2::<3>(tb, data, group),
-                    2 => encode_group_gfni4::<2>(tb, data, group),
-                    _ => encode_group_gfni4::<1>(tb, data, group),
+                    8 => encode_group_gfni::<8, 1>(tb, data, group),
+                    7 => encode_group_gfni::<7, 1>(tb, data, group),
+                    6 => encode_group_gfni::<6, 1>(tb, data, group),
+                    5 => encode_group_gfni::<5, 1>(tb, data, group),
+                    4 => encode_group_gfni::<4, 2>(tb, data, group),
+                    3 => encode_group_gfni::<3, 2>(tb, data, group),
+                    2 => encode_group_gfni::<2, 4>(tb, data, group),
+                    _ => encode_group_gfni::<1, 4>(tb, data, group),
                 }
             }
             row += g;
