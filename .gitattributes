@@ -17,6 +17,7 @@
 # conformance claim in corpus/LEDGER.md. Deleting them to tidy a graph would
 # throw away the evidence that the claims are checkable.
 tools/oracle/*.c linguist-detectable=false
+tools/bench/ir/*.c linguist-detectable=false
 
 # Golden vectors and fuzz corpora are data, not source. Marking them keeps a
 # future binary/extensionless heuristic from counting them as a language and
