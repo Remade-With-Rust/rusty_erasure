@@ -435,3 +435,64 @@ fn avx2_raid_checkers_catch_every_byte() {
 fn gfni_raid_checkers_catch_every_byte() {
     check_raid_checkers(Level::Gfni);
 }
+
+/// Encodes that are secretly XOR or P+Q take the RAID kernels; matrices one
+/// coefficient away from that shape must not.
+fn check_raid_shapes(level: Level) {
+    let Some(simd) = level_or_skip(level) else {
+        return;
+    };
+    let scalar = Kernels::scalar();
+    let mut rng = Rng(0x5AFE_0010);
+    for len in [0usize, 1, 15, 16, 31, 32, 33, 127, 128, 300] {
+        for k in [1usize, 2, 3, 8, 9, 20] {
+            let ones = vec![1u8; k];
+            let mut pq = ones.clone();
+            let mut c = 1u8;
+            for _ in 0..k {
+                pq.push(c);
+                c = rusty_erasure_core::gf::mul(c, 2);
+            }
+            let mut cases = vec![ones.clone(), pq.clone(), [&pq[..], &ones[..]].concat()];
+            for base in [ones, pq] {
+                for at in [0, k - 1, base.len() - 1] {
+                    let mut near = base.clone();
+                    near[at] ^= 3;
+                    cases.push(near);
+                }
+            }
+            let data: Vec<Vec<u8>> = (0..k).map(|_| rng.bytes(len)).collect();
+            let refs: Vec<&[u8]> = data.iter().map(|d| d.as_slice()).collect();
+            for coeffs in cases {
+                let rows = coeffs.len() / k;
+                let run = |set: &Kernels, fill: u8| {
+                    let mut out = vec![vec![fill; len]; rows];
+                    let mut r: Vec<&mut [u8]> = out.iter_mut().map(|x| &mut x[..]).collect();
+                    (set.encode)(&(set.init)(&coeffs), &refs, &mut r);
+                    out
+                };
+                assert_eq!(
+                    run(&scalar, 0),
+                    run(&simd, 0xAA),
+                    "{} k={k} len={len} {coeffs:?}",
+                    simd.name
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn ssse3_raid_shaped_encodes_match_scalar() {
+    check_raid_shapes(Level::Ssse3);
+}
+
+#[test]
+fn avx2_raid_shaped_encodes_match_scalar() {
+    check_raid_shapes(Level::Avx2);
+}
+
+#[test]
+fn gfni_raid_shaped_encodes_match_scalar() {
+    check_raid_shapes(Level::Gfni);
+}

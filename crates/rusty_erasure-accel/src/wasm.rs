@@ -13,9 +13,10 @@ pub(crate) mod imp {
     use core::arch::wasm32::*;
     use core::sync::atomic::Ordering;
 
-    use rusty_erasure_core::tables::{TABLE_BYTES, table_mul};
+    use rusty_erasure_core::tables::{TABLE_BYTES, nibble_table, table_mul};
 
     use crate::ACCEL_CENSUS_BYTES;
+    use crate::shape::{Shape, shape};
     use crate::tail::encode_tail_nibble;
 
     fn check_encode(gftbls: &[u8], data: &[&[u8]], out: &[&mut [u8]]) -> usize {
@@ -130,6 +131,15 @@ pub(crate) mod imp {
 
     pub(crate) fn encode_simd128(gftbls: &[u8], data: &[&[u8]], out: &mut [&mut [u8]]) {
         let k = data.len();
+        // The RAID wrappers validate lengths and count the bytes themselves.
+        match shape(gftbls, k, out.len(), nibble_table) {
+            Shape::Xor => return raid_xor_simd128(data, out[0]),
+            Shape::Pq => {
+                let (p, q) = out.split_at_mut(1);
+                return raid_pq_simd128(data, p[0], q[0]);
+            }
+            Shape::Coded => {}
+        }
         check_encode(gftbls, data, out);
         let mut row = 0usize;
         while row < out.len() {

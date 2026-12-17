@@ -236,6 +236,8 @@ pub(crate) mod imp {
     use core::arch::x86_64::*;
     use rusty_erasure_core::tables;
 
+    use crate::shape::{Shape, shape};
+
     // ---------------- AVX2 ----------------
 
     /// One fused nibble encode step: `C` 32-byte chunks at offset `at`, each
@@ -361,12 +363,45 @@ pub(crate) mod imp {
         }
     }
 
+    /// Run a one- or two-row encode on the RAID kernels when its tables say it
+    /// is plain XOR or P+Q; `false` when it is neither. The kernels validate
+    /// the lengths and count the bytes. Kept in a frame of its own: inlined, it
+    /// changed how the general loops compile (+1.2% on (10,4)).
+    #[inline(never)]
+    fn raid_shaped<const TB: usize>(
+        gftbls: &[u8],
+        data: &[&[u8]],
+        out: &mut [&mut [u8]],
+        table: fn(u8) -> [u8; TB],
+        xor: fn(&[&[u8]], &mut [u8]),
+        pq: fn(&[&[u8]], &mut [u8], &mut [u8]),
+    ) -> bool {
+        match (shape(gftbls, data.len(), out.len(), table), out) {
+            (Shape::Xor, [p]) => xor(data, p),
+            (Shape::Pq, [p, q]) => pq(data, p, q),
+            _ => return false,
+        }
+        true
+    }
+
     /// Safe wrapper: groups rows by 4 and dispatches the monomorphized fused
     /// kernels. SAFETY invariant for every unsafe call below: this fn pointer
     /// is only handed out by `kernels_at` after `avx2` detection succeeded,
     /// and `check_encode` has re-validated every slice length.
     pub(crate) fn encode_avx2(gftbls: &[u8], data: &[&[u8]], out: &mut [&mut [u8]]) {
         let k = data.len();
+        if out.len() <= 2
+            && raid_shaped(
+                gftbls,
+                data,
+                out,
+                tables::nibble_table,
+                raid_xor_avx2,
+                raid_pq_avx2,
+            )
+        {
+            return;
+        }
         let len = check_encode(gftbls, data, out, TABLE_BYTES);
         if k == 0 || len == 0 {
             // An empty sum is zero; the steps require a first source.
@@ -596,6 +631,18 @@ pub(crate) mod imp {
 
     pub(crate) fn encode_ssse3(gftbls: &[u8], data: &[&[u8]], out: &mut [&mut [u8]]) {
         let k = data.len();
+        if out.len() <= 2
+            && raid_shaped(
+                gftbls,
+                data,
+                out,
+                tables::nibble_table,
+                raid_xor_sse2,
+                raid_pq_sse2,
+            )
+        {
+            return;
+        }
         let len = check_encode(gftbls, data, out, TABLE_BYTES);
         if k == 0 || len == 0 {
             // An empty sum is zero; the steps require a first source.
@@ -956,6 +1003,18 @@ pub(crate) mod imp {
     /// every slice length.
     pub(crate) fn encode_gfni(gftbls: &[u8], data: &[&[u8]], out: &mut [&mut [u8]]) {
         let k = data.len();
+        if out.len() <= 2
+            && raid_shaped(
+                gftbls,
+                data,
+                out,
+                tables::affine_table,
+                raid_xor_avx2,
+                raid_pq_gfni,
+            )
+        {
+            return;
+        }
         let len = check_encode(gftbls, data, out, tables::GFNI_TABLE_BYTES);
         if k == 0 || len == 0 {
             // An empty sum is zero; the steps below require a first source.

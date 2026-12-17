@@ -146,10 +146,16 @@ const fn build_affine_table() -> [u64; 256] {
 /// All 256 multiply-by-`c` affine matrices, const-generated at compile time.
 pub const AFFINE: [u64; 256] = build_affine_table();
 
+/// The 8-byte affine table of one coefficient (little-endian [`AFFINE`]).
+#[inline]
+pub fn affine_table(c: u8) -> [u8; GFNI_TABLE_BYTES] {
+    static MATRICES: [u64; 256] = AFFINE;
+    MATRICES[c as usize].to_le_bytes()
+}
+
 /// Expand a row-major coefficient block into GFNI affine tables — 8
 /// little-endian bytes per coefficient, the layout ISA-L's GFNI kernels use.
 pub fn init_tables_gfni(coeffs: &[u8]) -> Vec<u8> {
-    static MATRICES: [u64; 256] = AFFINE;
     let mut out = vec![0u8; coeffs.len() * GFNI_TABLE_BYTES];
     for (t, &c) in out
         .as_chunks_mut::<GFNI_TABLE_BYTES>()
@@ -157,7 +163,7 @@ pub fn init_tables_gfni(coeffs: &[u8]) -> Vec<u8> {
         .iter_mut()
         .zip(coeffs)
     {
-        *t = MATRICES[c as usize].to_le_bytes();
+        *t = affine_table(c);
     }
     out
 }
