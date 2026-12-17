@@ -118,12 +118,15 @@ fn check_encode(gftbls: &[u8], data: &[&[u8]], out: &[&mut [u8]], table_bytes: u
         out.len(),
         k
     );
-    for s in data {
-        assert_eq!(s.len(), len, "source length mismatch");
-    }
-    for o in out {
-        assert_eq!(o.len(), len, "output length mismatch");
-    }
+    // Branch-free folds: one test per slice list, not one per slice.
+    assert!(
+        data.iter().fold(0, |d, s| d | (s.len() ^ len)) == 0,
+        "source length mismatch"
+    );
+    assert!(
+        out.iter().fold(0, |d, o| d | (o.len() ^ len)) == 0,
+        "output length mismatch"
+    );
     ACCEL_CENSUS_BYTES.fetch_add((k * len) as u64, Ordering::Relaxed);
     len
 }
@@ -565,17 +568,102 @@ pub(crate) mod imp {
         )
     }
 
-    /// Scalar tail for the GFNI encode: exact via coefficient + `gf::mul`.
-    fn encode_tail_gfni(gftbls: &[u8], data: &[&[u8]], out: &mut [&mut [u8]], i: usize) {
-        let k = data.len();
-        for (r, dest) in out.iter_mut().enumerate() {
-            for (x, d) in dest[i..].iter_mut().enumerate() {
-                let mut acc = 0u8;
-                for (j, src) in data.iter().enumerate() {
-                    let c = coeff_from_affine(affine_at(gftbls, r * k + j));
-                    acc ^= rusty_erasure_core::gf::mul(c, src[i + x]);
+    /// Load `n` (1..32) bytes so that [`scatter`] with the same `n` puts every
+    /// byte back where it came from: two overlapping halves of the largest
+    /// power-of-two width that fits. Lane order is scrambled, which is
+    /// harmless because every kernel op is byte-wise.
+    ///
+    /// # Safety
+    /// AVX2 enabled in the caller; `p` valid for `n` bytes; `1 <= n < 32`.
+    #[inline(always)]
+    unsafe fn gather(p: *const u8, n: usize) -> __m256i {
+        // SAFETY: each branch reads [0, w) and [n - w, n) with w <= n.
+        unsafe {
+            if n >= 16 {
+                _mm256_loadu2_m128i(p.add(n - 16) as *const __m128i, p as *const __m128i)
+            } else if n >= 8 {
+                let lo = (p as *const i64).read_unaligned();
+                let hi = (p.add(n - 8) as *const i64).read_unaligned();
+                _mm256_castsi128_si256(_mm_set_epi64x(hi, lo))
+            } else if n >= 4 {
+                let lo = (p as *const u32).read_unaligned() as u64;
+                let hi = (p.add(n - 4) as *const u32).read_unaligned() as u64;
+                _mm256_castsi128_si256(_mm_cvtsi64_si128((lo | hi << 32) as i64))
+            } else {
+                // 1..=3 bytes: first, middle, last (some coincide).
+                let b = *p as u32 | (*p.add(n / 2) as u32) << 8 | (*p.add(n - 1) as u32) << 16;
+                _mm256_castsi128_si256(_mm_cvtsi32_si128(b as i32))
+            }
+        }
+    }
+
+    /// Inverse of [`gather`]. Positions covered twice receive the same value
+    /// twice, because both copies went through the same byte-wise operation.
+    ///
+    /// # Safety
+    /// As [`gather`], with `p` writable.
+    #[inline(always)]
+    unsafe fn scatter(p: *mut u8, n: usize, v: __m256i) {
+        // SAFETY: the write windows are exactly gather's read windows.
+        unsafe {
+            let x = _mm256_castsi256_si128(v);
+            if n >= 16 {
+                _mm256_storeu2_m128i(p.add(n - 16) as *mut __m128i, p as *mut __m128i, v);
+            } else if n >= 8 {
+                (p as *mut i64).write_unaligned(_mm_cvtsi128_si64(x));
+                (p.add(n - 8) as *mut i64).write_unaligned(_mm_extract_epi64::<1>(x));
+            } else if n >= 4 {
+                let q = _mm_cvtsi128_si64(x) as u64;
+                (p as *mut u32).write_unaligned(q as u32);
+                (p.add(n - 4) as *mut u32).write_unaligned((q >> 32) as u32);
+            } else {
+                let b = _mm_cvtsi128_si32(x) as u32;
+                *p = b as u8;
+                *p.add(n / 2) = (b >> 8) as u8;
+                *p.add(n - 1) = (b >> 16) as u8;
+            }
+        }
+    }
+
+    /// Finish bytes `[i, len)`, `len - i < 32`, of a GFNI encode group. Encode
+    /// OVERWRITES, so a stripe of 32+ bytes just re-encodes its last 32 bytes
+    /// as one whole vector; shorter stripes go through [`gather`]. The scalar
+    /// loop this replaces was 73% of a 4127-byte encode (LEDGER 2026-12-17).
+    ///
+    /// # Safety
+    /// As [`gfni_step`], for `len` bytes; `k >= 1`.
+    #[inline(always)]
+    #[allow(clippy::needless_range_loop)] // see encode_group_avx2
+    unsafe fn gfni_tail<const R: usize>(
+        tp: *const u8,
+        data: &[&[u8]],
+        ops: &[*mut u8; R],
+        i: usize,
+        len: usize,
+    ) {
+        if i >= len {
+            return;
+        }
+        // SAFETY: the window is [len - 32, len) or, below 32, gather/scatter's
+        // [0, len); tables are this function's contract.
+        unsafe {
+            if len >= 32 {
+                return gfni_step::<R, 1>(tp, data, ops, len - 32);
+            }
+            let row_stride = data.len().wrapping_mul(8);
+            let mut acc = [_mm256_setzero_si256(); R];
+            let mut t = tp;
+            for src in data {
+                let s = gather(src.as_ptr(), len);
+                for r in 0..R {
+                    let m = t.add(row_stride.wrapping_mul(r)) as *const i64;
+                    let a = _mm256_set1_epi64x(m.read_unaligned());
+                    acc[r] = _mm256_xor_si256(acc[r], _mm256_gf2p8affine_epi64_epi8::<0>(s, a));
                 }
-                *d = acc;
+                t = t.add(8);
+            }
+            for r in 0..R {
+                scatter(ops[r], len, acc[r]);
             }
         }
     }
@@ -674,8 +762,8 @@ pub(crate) mod imp {
                 gfni_step::<R, 1>(tp, data, &ops, i);
                 i += 32;
             }
+            gfni_tail::<R>(tp, data, &ops, i, len);
         }
-        encode_tail_gfni(gftbls, data, out, i);
     }
 
     /// One step of the register lane: `C` chunks at offset `at`, matrices and
@@ -756,8 +844,8 @@ pub(crate) mod imp {
                 gfni_reg_step::<K, R, 1>(&mats, &srcs, &ops, i);
                 i += 32;
             }
+            gfni_tail::<R>(gftbls.as_ptr(), data, &ops, i, len);
         }
-        encode_tail_gfni(gftbls, data, out, i);
     }
 
     /// Safe wrapper. SAFETY invariant: this fn pointer is only handed out by

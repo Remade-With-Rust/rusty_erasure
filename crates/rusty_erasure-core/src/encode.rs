@@ -43,6 +43,28 @@ pub struct Coder {
     kernels: Kernels,
 }
 
+/// Every length in `lens` must equal `expected`. The accept path is one
+/// branch-free fold; only a mismatch walks again to name the first offender,
+/// as `base` plus its position.
+#[inline]
+fn check_lens<I>(lens: I, expected: usize, base: usize) -> Result<(), CodeError>
+where
+    I: Iterator<Item = usize> + Clone,
+{
+    if lens.clone().fold(0, |d, l| d | (l ^ expected)) == 0 {
+        return Ok(());
+    }
+    let (i, got) = lens
+        .enumerate()
+        .find(|&(_, l)| l != expected)
+        .expect("the fold found a mismatch");
+    Err(CodeError::ShardLength {
+        index: base + i,
+        expected,
+        got,
+    })
+}
+
 impl Coder {
     /// Build a coder from an encode matrix (`rows = k + p`, `cols = k`, top
     /// block identity — what [`Matrix::reed_solomon`] / [`Matrix::cauchy`]
@@ -107,16 +129,7 @@ impl Coder {
                 got: data.len(),
             });
         }
-        for (index, d) in data.iter().enumerate() {
-            if d.len() != len {
-                return Err(CodeError::ShardLength {
-                    index,
-                    expected: len,
-                    got: d.len(),
-                });
-            }
-        }
-        Ok(())
+        check_lens(data.iter().map(|d| d.len()), len, 0)
     }
 
     /// Encode: `k` equal-length source shards in, `p` parity shards out
@@ -129,15 +142,7 @@ impl Coder {
             });
         }
         let len = parity.first().map_or(0, |b| b.len());
-        for (index, b) in parity.iter().enumerate() {
-            if b.len() != len {
-                return Err(CodeError::ShardLength {
-                    index: self.k() + index,
-                    expected: len,
-                    got: b.len(),
-                });
-            }
-        }
+        check_lens(parity.iter().map(|b| b.len()), len, self.k())?;
         self.check_data(data, len)?;
         (self.kernels.encode)(&self.gftbls, data, parity);
         Ok(())
@@ -166,15 +171,7 @@ impl Coder {
                 got: parity.len(),
             });
         }
-        for (index, b) in parity.iter().enumerate() {
-            if b.len() != data.len() {
-                return Err(CodeError::ShardLength {
-                    index: k + index,
-                    expected: data.len(),
-                    got: b.len(),
-                });
-            }
-        }
+        check_lens(parity.iter().map(|b| b.len()), data.len(), k)?;
         (self.kernels.update)(&self.gftbls, k, shard_index, data, parity);
         Ok(())
     }
@@ -189,15 +186,7 @@ impl Coder {
             });
         }
         let len = parity.first().map_or(0, |b| b.len());
-        for (index, b) in parity.iter().enumerate() {
-            if b.len() != len {
-                return Err(CodeError::ShardLength {
-                    index: self.k() + index,
-                    expected: len,
-                    got: b.len(),
-                });
-            }
-        }
+        check_lens(parity.iter().map(|b| b.len()), len, self.k())?;
         self.check_data(data, len)?;
         // One fused kernel call re-encodes every parity row in a single walk
         // of the sources (brick: data was read p times, once per row — the
