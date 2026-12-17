@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.5](https://github.com/Remade-With-Rust/rusty_erasure/compare/rusty_erasure-accel-v0.4.4...rusty_erasure-accel-v0.4.5) - 2026-12-17
+
+### Other
+
+- lead with the measured wins
+- Publish the ten-vein clock results, losses included
+- Prove the new tail windows; changelog and unsafe inventory
+- Vein 10: encodes that are really XOR or P+Q take the RAID kernels
+- Vein 6: SIMD RAID checkers on every ISA, and verify a tile at a time
+- Gate the SSSE3 encode loop on row count: no cell regresses
+- Vein 5: one update kernel per ISA, vector tails, tighter loops everywhere
+- Vein 4: vector tails and wider blocks for nibble encode and RAID, every ISA
+- Vein 3: vector tails for the GFNI encode at every length
+- Vein 2: double-chunk lane for 5 and 6 rows, and 6+g grouping above that
+- Vein 1: no per-coefficient checks in the GFNI encode loops
+- 37,993 active installs
+- 36,705 active installs
+- 12,096 active installs
+
 ## [0.4.4](https://github.com/Remade-With-Rust/rusty_erasure/compare/rusty_erasure-accel-v0.4.3...rusty_erasure-accel-v0.4.4) - 2026-11-23
 
 ### Other
