@@ -24,6 +24,9 @@ on:
       tag:
         description: "Existing tag to build, e.g. rusty_erasure-cli-v0.4.5. Empty: a dry run that attaches nothing."
         required: false
+      only:
+        description: "Build one target, e.g. x86_64-pc-windows-msvc, and leave the release's other files alone. Empty: all."
+        required: false
 
 permissions:
   contents: write
@@ -42,6 +45,7 @@ jobs:
     outputs:
       tag: ${{ steps.find.outputs.tag }}
       ref: ${{ steps.find.outputs.ref }}
+      matrix: ${{ steps.find.outputs.matrix }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -49,6 +53,12 @@ jobs:
       - id: find
         env:
           ASKED: ${{ inputs.tag }}
+          ONLY: ${{ inputs.only }}
+          TARGETS: >-
+            [{"os": "ubuntu-latest", "target": "x86_64-unknown-linux-gnu"},
+             {"os": "ubuntu-24.04-arm", "target": "aarch64-unknown-linux-gnu"},
+             {"os": "windows-latest", "target": "x86_64-pc-windows-msvc"},
+             {"os": "macos-latest", "target": "aarch64-apple-darwin"}]
           SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
         run: |
           if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
@@ -59,6 +69,9 @@ jobs:
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          matrix="$(jq -c --arg only "$ONLY" 'map(select($only == "" or .target == $only))' <<< "$TARGETS")"
+          [ "$matrix" != "[]" ] || { echo "no such target: $ONLY"; exit 1; }
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
           echo "building '${ref:-nothing}', release '${tag:-none}'"
 
   artifacts:
@@ -67,23 +80,21 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-          - os: macos-latest
-            target: aarch64-apple-darwin
+        include: ${{ fromJSON(needs.resolve.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ needs.resolve.outputs.ref }}
       - uses: taiki-e/install-action@37f7c5781271959fb65b6b35224e28652ff2b63d # v2
+        if: runner.os != 'Windows'
         with:
           tool: cargo-auditable@0.7.5,cargo-cyclonedx@0.5.9
+      # The action unpacks .zip files with `unzip`, which the current Windows
+      # image does not have (0.4.6 went out without Windows files at first).
+      - name: install the same tools from source
+        if: runner.os == 'Windows'
+        run: cargo install --locked cargo-auditable@0.7.5 cargo-cyclonedx@0.5.9
 
       # Control Flow Guard is applied to the SHIPPED BINARY ONLY, never to
       # the library or to benchmark builds: it instruments indirect calls,
