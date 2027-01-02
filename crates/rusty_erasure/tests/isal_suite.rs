@@ -382,3 +382,59 @@ fn over_length_buffers_match_exact_ones() {
     assert!(ec_encode_data(8, 1, 0, &g, &[&d], &mut []).is_ok());
     assert!(ec_encode_data_update(8, 1, 0, 0, &g, &d, &mut []).is_ok());
 }
+
+/// Counts with no slice behind them (`k`, `vec_i`, dimensions) must be rejected
+/// however large. Each value here makes an unchecked size product wrap to
+/// something that looks in range. Run this WITHOUT `overflow-checks` too (CI
+/// does): with them on, the wrap is a panic and the bug it hides is invisible.
+#[test]
+fn absurd_counts_are_errors_not_wraps() {
+    use rusty_erasure::isal::*;
+    let g = [9u8; 96];
+    let s = [1u8; 64];
+    for k in [
+        usize::MAX,
+        usize::MAX / 2 + 1,
+        usize::MAX / 32 + 1,
+        usize::MAX / 64 + 1,
+    ] {
+        for rows in 2usize..=9 {
+            let mut o = vec![[0u8; 64]; rows];
+            let mut r: Vec<&mut [u8]> = o.iter_mut().map(|x| &mut x[..]).collect();
+            for vec_i in [0, 1, k - 1] {
+                let got = ec_encode_data_update(64, k, rows, vec_i, &g, &s, &mut r);
+                assert!(got.is_err(), "update k={k} rows={rows} vec_i={vec_i}");
+            }
+        }
+        let vec_i = k.min(usize::MAX - 1);
+        assert!(gf_vect_mad(64, usize::MAX, vec_i, &g, &s, &mut [0u8; 64]).is_err());
+        for (a, b) in [(k, 1), (k, 2), (1, k), (2, k), (k, k)] {
+            assert!(rusty_erasure::compat::reed_solomon_erasure_matrix(a, b).is_err());
+            assert!(rusty_erasure::Matrix::cauchy(a, b).is_err());
+            assert!(rusty_erasure::Matrix::reed_solomon(a, b).is_err());
+        }
+    }
+}
+
+/// With one output row `k` never reaches an address, so any `k` is valid, in
+/// every build profile.
+#[test]
+fn one_row_update_accepts_any_k() {
+    use rusty_erasure::isal::*;
+    let mut g = [0u8; 32];
+    ec_init_tables(1, 1, &[9], &mut g).expect("tables");
+    let mut o = [0u8; 64];
+    let got = ec_encode_data_update(64, usize::MAX, 1, 0, &g, &[1; 64], &mut [&mut o]);
+    assert_eq!((got, o), (Ok(()), [9u8; 64]));
+}
+
+/// `rows * k * 32` is exactly 2^32 here: zero on a 32-bit target.
+#[test]
+#[cfg(target_pointer_width = "32")]
+fn table_length_does_not_wrap_on_32_bit() {
+    let (k, rows) = (2048usize, 65536usize);
+    let data = vec![&[1u8][..]; k];
+    let mut out = vec![0u8; rows];
+    let mut refs: Vec<&mut [u8]> = out.chunks_mut(1).collect();
+    assert!(rusty_erasure::isal::ec_encode_data(1, k, rows, &[], &data, &mut refs).is_err());
+}

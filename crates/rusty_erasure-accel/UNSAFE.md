@@ -49,6 +49,12 @@ the only route, and the intrinsics are `unsafe` by signature.
    pointer reads, covered by the two table-offset proofs; they used to be
    bounds-checked slices inside the innermost loop (LEDGER 2026-12-17).
 
+The `update` kernels take `k` as a bare number, so their length check goes
+through `tables::update_table_bytes`, which cannot wrap (proof:
+`update_table_bytes_covers_every_row`). In 0.4.5 it could, in any build without
+`overflow-checks`, and this crate's own gates all had them on. A length check
+on a caller-supplied count must use checked arithmetic, whatever the profile.
+
 Most of the `unsafe fn`s are `#[inline(always)]` steps (`gfni_step`,
 `xor_step_avx2`, `gather`, ...) shared by every kernel that needs that shape,
 which is why there are more functions and fewer unsafe blocks than before.

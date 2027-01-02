@@ -21,6 +21,10 @@ use crate::matrix::Matrix;
 #[derive(Debug, Clone)]
 pub struct DecodePlan {
     gftbls: Vec<u8>,
+    /// The set `gftbls` was expanded for. Table formats are private to a kernel
+    /// set, so the plan brings its own: using the calling coder's set returned
+    /// `Ok` with wrong bytes when the two differed.
+    kernels: Kernels,
     survivors: Vec<usize>,
     rebuild: Vec<usize>,
     n: usize,
@@ -370,6 +374,7 @@ impl Coder {
         let coeffs = self.decode_rows(&survivors, rebuild)?;
         Ok(DecodePlan {
             gftbls: (self.kernels.init)(&coeffs),
+            kernels: self.kernels,
             survivors,
             rebuild: rebuild.to_vec(),
             n,
@@ -384,6 +389,13 @@ impl Coder {
         shards: &[Option<&[u8]>],
         out: &mut [&mut [u8]],
     ) -> Result<(), RecoverError> {
+        if plan.survivors.len() != self.k() {
+            return Err(CodeError::ShardCount {
+                expected: self.k(),
+                got: plan.survivors.len(),
+            }
+            .into());
+        }
         if shards.len() != plan.n {
             return Err(CodeError::ShardCount {
                 expected: plan.n,
@@ -398,34 +410,29 @@ impl Coder {
             }
             .into());
         }
+        let Some(first) = out.first() else {
+            return Ok(()); // nothing was lost, nothing to rebuild
+        };
+        let len = first.len();
         let mut src: Vec<&[u8]> = Vec::with_capacity(plan.survivors.len());
-        let len = out.first().map_or(0, |b| b.len());
         for &i in &plan.survivors {
-            let s = shards[i].ok_or(RecoverError::TooManyMissing {
+            src.push(shards[i].ok_or(RecoverError::TooManyMissing {
                 missing: 1,
                 p: self.p(),
-            })?;
-            if s.len() != len {
-                return Err(CodeError::ShardLength {
-                    index: i,
-                    expected: len,
-                    got: s.len(),
-                }
-                .into());
-            }
-            src.push(s);
+            })?);
         }
-        for b in out.iter() {
-            if b.len() != len {
-                return Err(CodeError::ShardLength {
-                    index: 0,
-                    expected: len,
-                    got: b.len(),
-                }
-                .into());
-            }
+        let named = |at: usize, of: &[usize], got: usize| CodeError::ShardLength {
+            index: of[at],
+            expected: len,
+            got,
+        };
+        if let Some(at) = src.iter().position(|s| s.len() != len) {
+            return Err(named(at, &plan.survivors, src[at].len()).into());
         }
-        (self.kernels.encode)(&plan.gftbls, &src, out);
+        if let Some(at) = out.iter().position(|b| b.len() != len) {
+            return Err(named(at, &plan.rebuild, out[at].len()).into());
+        }
+        (plan.kernels.encode)(&plan.gftbls, &src, out);
         Ok(())
     }
 
@@ -484,6 +491,10 @@ impl Coder {
                 missing: n - present,
                 p: self.p(),
             });
+        }
+
+        if rebuild.is_empty() {
+            return Ok(()); // nothing was lost, nothing to rebuild
         }
 
         // Shard length agreement across every present shard and output buffer.

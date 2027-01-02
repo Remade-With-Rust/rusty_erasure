@@ -5,6 +5,11 @@
 #[global_allocator]
 static ALLOC: rusty_erasure_alloc::HouseAllocator = rusty_erasure_alloc::house_allocator();
 
+mod files;
+mod sha256;
+
+use std::collections::HashMap;
+use std::ffi::OsString;
 use std::hint::black_box;
 use std::process::ExitCode;
 use std::time::Instant;
@@ -25,9 +30,14 @@ VERBS:
     census      run a fixed workload through the shipping path and print the
                 kernel-reach census; exits 1 if a SIMD set was selected but
                 did not carry 100% of the bytes
-    encode      encode k source shards into p parity shards       (lands M7, streaming API)
-    recover     rebuild missing shards from survivors             (lands M7, streaming API)
-    verify      check parity consistency                          (lands M7, streaming API)
+    encode      split a file into k data + p parity shard files
+                  --in FILE --out DIR [--k N --p N] [--matrix cauchy|rs]
+                  (default 4 2 cauchy; never overwrites)
+    recover     rebuild missing and damaged shards in place, from any k good ones
+                  --shards DIR [--out FILE]   (also write the original file)
+    verify      check every shard, and that parity agrees with data; exits 1
+                when something is wrong
+                  --shards DIR
     help        print this message
 
 Mission plan: docs/plans/erasure_mission.md. No claim without a ledger entry.";
@@ -405,8 +415,60 @@ fn census_verb() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// `encode`, `recover`, `verify`: `Ok((healthy, report))`, or a usage or I/O error.
+fn file_verb(verb: &str, args: &[OsString]) -> Result<(bool, String), String> {
+    // Paths need not be UTF-8, so these values stay `OsString`.
+    let mut flags: HashMap<&str, &OsString> = HashMap::new();
+    for pair in args.chunks(2) {
+        let name = pair[0]
+            .to_str()
+            .and_then(|a| a.strip_prefix("--"))
+            .ok_or_else(|| format!("unexpected argument {:?}", pair[0]))?;
+        let value = pair
+            .get(1)
+            .ok_or_else(|| format!("--{name} needs a value"))?;
+        if flags.insert(name, value).is_some() {
+            return Err(format!("--{name} is given twice"));
+        }
+    }
+    let known: &[&str] = match verb {
+        "encode" => &["in", "out", "k", "p", "matrix"],
+        "recover" => &["shards", "out"],
+        _ => &["shards"],
+    };
+    if let Some(bad) = flags.keys().find(|f| !known.contains(f)) {
+        return Err(format!("unknown option --{bad}"));
+    }
+    let path = |name: &str| flags.get(name).map(|v| std::path::Path::new(*v));
+    let count = |name: &str, default: usize| match flags.get(name) {
+        None => Ok(default),
+        Some(v) => v
+            .to_str()
+            .and_then(|v| v.parse().ok())
+            .ok_or_else(|| format!("--{name}: {v:?} is not a number")),
+    };
+    let need = |name: &str| path(name).ok_or_else(|| format!("--{name} is required"));
+    match verb {
+        "encode" => {
+            let vandermonde = match flags.get("matrix").map(|v| v.to_str().unwrap_or("?")) {
+                None | Some("cauchy") => false,
+                Some("rs") => true,
+                Some(m) => return Err(format!("--matrix: '{m}' (want cauchy|rs)")),
+            };
+            let (k, p) = (count("k", 4)?, count("p", 2)?);
+            files::encode(k, p, vandermonde, need("in")?, need("out")?).map(|t| (true, t))
+        }
+        "recover" => files::recover(need("shards")?, path("out")).map(|t| (true, t)),
+        _ => files::verify(need("shards")?),
+    }
+}
+
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let raw: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let args: Vec<String> = raw
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
     let Some(verb) = args.first() else {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
@@ -424,13 +486,16 @@ fn main() -> ExitCode {
             }
         },
         "census" => census_verb(),
-        "encode" | "recover" | "verify" => {
-            eprintln!(
-                "rerasure {verb}: not built yet — lands at M7 with the streaming API \
-                 (docs/plans/erasure_mission.md §8)"
-            );
-            ExitCode::from(3)
-        }
+        "encode" | "recover" | "verify" => match file_verb(verb, &raw[1..]) {
+            Ok((ok, text)) => {
+                println!("{text}");
+                ExitCode::from(u8::from(!ok))
+            }
+            Err(e) => {
+                eprintln!("rerasure {verb}: {e}");
+                ExitCode::from(2)
+            }
+        },
         other => {
             eprintln!("rerasure: unknown verb '{other}'\n\n{USAGE}");
             ExitCode::from(2)

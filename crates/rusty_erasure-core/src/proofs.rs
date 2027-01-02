@@ -252,3 +252,23 @@ fn precomputed_loop_end_is_in_bounds() {
     assert!(end <= n);
     assert!(n - end < w);
 }
+
+/// `update_table_bytes` over the WHOLE `usize` domain of `k` and `vec_i`: when
+/// it answers, every row's table ends inside that many bytes and no product on
+/// the way wrapped. The update kernels' raw table reads rest on this.
+#[kani::proof]
+#[kani::unwind(10)]
+fn update_table_bytes_covers_every_row() {
+    let rows: usize = kani::any();
+    let k: usize = kani::any();
+    let vec_i: usize = kani::any();
+    kani::assume(rows >= 1 && rows <= 8);
+    if let Some(need) = crate::tables::update_table_bytes(rows, k, vec_i, TABLE_BYTES) {
+        let mut r = 0;
+        while r < rows {
+            let end = (r as u128 * k as u128 + vec_i as u128 + 1) * TABLE_BYTES as u128;
+            assert!(end <= need as u128);
+            r += 1;
+        }
+    }
+}

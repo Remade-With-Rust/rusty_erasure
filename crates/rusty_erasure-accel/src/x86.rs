@@ -110,10 +110,16 @@ pub fn kernels_at(level: Level) -> Option<Kernels> {
 /// asserts run once per call, not per element.
 #[cfg(target_arch = "x86_64")]
 fn check_encode(gftbls: &[u8], data: &[&[u8]], out: &[&mut [u8]], table_bytes: usize) -> usize {
+    if out.is_empty() {
+        return 0; // no rows: no work, and no length to hold the sources to
+    }
     let k = data.len();
     let len = out.first().map_or(0, |b| b.len());
     assert!(
-        gftbls.len() >= out.len() * k * table_bytes,
+        out.len()
+            .checked_mul(k)
+            .and_then(|n| n.checked_mul(table_bytes))
+            .is_some_and(|need| gftbls.len() >= need),
         "gftbls too short for {} rows x {} sources",
         out.len(),
         k
@@ -234,7 +240,7 @@ pub fn raid_check_kernels_at(level: Level) -> Option<crate::RaidCheckKernels> {
 pub(crate) mod imp {
     use super::*;
     use core::arch::x86_64::*;
-    use rusty_erasure_core::tables;
+    use rusty_erasure_core::tables::{self, update_table_bytes};
 
     use crate::shape::{Shape, shape};
 
@@ -1478,7 +1484,7 @@ pub(crate) mod imp {
     ) {
         assert!(vec_i < k, "source index in range");
         assert!(
-            gftbls.len() >= ((outs.len().saturating_sub(1)) * k + vec_i + 1) * tb,
+            update_table_bytes(outs.len(), k, vec_i, tb).is_some_and(|need| gftbls.len() >= need),
             "gftbls too short"
         );
         assert!(
@@ -1571,7 +1577,9 @@ pub(crate) mod imp {
         outs: &mut [&mut [u8]],
     ) {
         check_update(gftbls, k, vec_i, src, outs, tables::GFNI_TABLE_BYTES);
-        let stride = k * tables::GFNI_TABLE_BYTES;
+        // May wrap only with a single row, where it is multiplied by zero:
+        // for more, check_update bounded `k`.
+        let stride = k.wrapping_mul(tables::GFNI_TABLE_BYTES);
         for (g, group) in outs.chunks_mut(8).enumerate() {
             // SAFETY: handed out only after gfni detection; check_update bounded
             // the last row's table and every slice length.
@@ -1700,7 +1708,9 @@ pub(crate) mod imp {
         outs: &mut [&mut [u8]],
     ) {
         check_update(gftbls, k, vec_i, src, outs, TABLE_BYTES);
-        let stride = k * TABLE_BYTES;
+        // May wrap only with a single row, where it is multiplied by zero:
+        // for more, check_update bounded `k`.
+        let stride = k.wrapping_mul(TABLE_BYTES);
         for (g, group) in outs.chunks_mut(4).enumerate() {
             // SAFETY: handed out only after avx2 detection; check_update bounded
             // the last row's table and every slice length.
@@ -1818,7 +1828,9 @@ pub(crate) mod imp {
         outs: &mut [&mut [u8]],
     ) {
         check_update(gftbls, k, vec_i, src, outs, TABLE_BYTES);
-        let stride = k * TABLE_BYTES;
+        // May wrap only with a single row, where it is multiplied by zero:
+        // for more, check_update bounded `k`.
+        let stride = k.wrapping_mul(TABLE_BYTES);
         for (g, group) in outs.chunks_mut(4).enumerate() {
             // SAFETY: handed out only after ssse3 detection; check_update bounded
             // the last row's table and every slice length.

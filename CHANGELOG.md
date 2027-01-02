@@ -6,7 +6,47 @@ changes are called out explicitly, per the hardening standard (H-38).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.4.6] — 2027-01-01
+
+### Security
+
+- **Fixed an out-of-bounds read reachable from safe code, present in 0.4.5
+  only.** `isal::ec_encode_data_update` and the `Kernels::update` function
+  pointers took a source count `k` with no slice behind it. In a build without
+  `overflow-checks`, which is the default for a crate that depends on this one,
+  a `k` near `usize::MAX / 64` or above wrapped the table-length check, and the
+  SIMD kernels then read outside the table slice: a crash, or parity computed
+  from neighbouring memory. `Coder` is not affected; it derives `k` from the
+  matrix. Callers that pass an attacker-controlled `k` should upgrade.
+- `isal::gf_vect_mad` with an out-of-range `vec_i`, and
+  `compat::reed_solomon_erasure_matrix` with dimensions that overflow, now
+  return errors in every build profile.
+- The test suite also runs without `overflow-checks` in CI, and a Kani proof
+  covers the size computation over the whole `usize` domain.
+
+### Added
+
+- **`rerasure encode`, `recover` and `verify` work on files.** They printed "not
+  built yet". Files are streamed, shards carry SHA-256 digests, damaged shards
+  are found and rebuilt, and nothing existing is overwritten except a shard
+  being repaired. The digests catch accidents, not tampering. The shard format
+  is documented at the top of `crates/rusty_erasure-cli/src/files.rs`.
+- `tables::update_table_bytes`.
+
+### Fixed (also in 0.4.4 and, as far as we know, earlier)
+
+- **`recover_with` could return `Ok` with wrong bytes.** A `DecodePlan` built by
+  one `Coder` and used with another on a different kernel set (say `Coder::new`,
+  which is scalar, and the facade's `coder()`) was read in the wrong table
+  format, or panicked. A plan now carries the kernel set it was built for.
+- `recover(.., &[], ..)`, rebuilding whatever is missing when nothing is,
+  panicked on every SIMD kernel set. It is now a no-op, as it was on scalar.
+- `recover_with` names the right shard when an output buffer has the wrong
+  length, and refuses a plan made for another `k`.
+- On 32-bit targets `isal::ec_init_tables` could return `Ok` without writing the
+  tables, and `isal::ec_encode_data` could panic, when the table size overflowed.
+
+## [0.4.5] — 2026-12-17
 
 Fewer instructions everywhere, and no shard length, parity count or checker
 left on a scalar path. **Encoded output is unchanged and remains byte-identical

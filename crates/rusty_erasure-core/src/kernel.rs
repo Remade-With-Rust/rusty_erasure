@@ -81,6 +81,11 @@ impl Kernels {
 }
 
 fn scalar_update(gftbls: &[u8], k: usize, vec_i: usize, src: &[u8], outs: &mut [&mut [u8]]) {
+    assert!(
+        crate::tables::update_table_bytes(outs.len(), k, vec_i, TABLE_BYTES)
+            .is_some_and(|need| gftbls.len() >= need),
+        "gftbls too short"
+    );
     SCALAR_CENSUS_BYTES.fetch_add(src.len() as u64, Ordering::Relaxed);
     // Fused: one walk of the source updates every row (p cache streams).
     let tbls: alloc::vec::Vec<&[u8; TABLE_BYTES]> = (0..outs.len())

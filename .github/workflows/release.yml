@@ -1,6 +1,11 @@
 name: release
 
-# Cut a release by pushing a tag: `git tag -s v1.0.0 -m ... && git push --tags`.
+# Runs after release-plz has published: that is what makes our releases, and it
+# tags them `rusty_erasure-cli-v0.4.5`, not `v0.4.5`. Waiting for a `v*` tag meant
+# this never ran for a release (0.4.3 to 0.4.5). Matching the real tag would not
+# have helped either: a tag pushed with GITHUB_TOKEN starts no workflow, while
+# `workflow_run` does fire. To add artifacts to an existing release, run it by
+# hand with its tag.
 # This workflow produces everything the hardening standard requires of a
 # release artifact (use-protection-please H-12, H-31, H-32, H-38):
 #   * binaries built with `cargo auditable`, so the shipped artifact carries
@@ -10,9 +15,15 @@ name: release
 #   * the provenance attestation GitHub can issue for the artifacts.
 
 on:
-  push:
-    tags: ["v*"]
+  workflow_run:
+    workflows: [release-plz]
+    types: [completed]
+    branches: [main]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build, e.g. rusty_erasure-cli-v0.4.5. Empty: a dry run that attaches nothing."
+        required: false
 
 permissions:
   contents: write
@@ -23,7 +34,36 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # Which release is this? Most release-plz runs only update its pull request
+  # and tag nothing; then there is nothing to build.
+  resolve:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.find.outputs.tag }}
+      ref: ${{ steps.find.outputs.ref }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - id: find
+        env:
+          ASKED: ${{ inputs.tag }}
+          SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            [ -z "$ASKED" ] || git rev-parse --verify --quiet "refs/tags/$ASKED" >/dev/null || { echo "no such tag: $ASKED"; exit 1; }
+            tag="$ASKED"; ref="${ASKED:-$SHA}"
+          else
+            tag="$(git tag --points-at "$SHA" --list 'rusty_erasure-cli-v*' | head -n 1)"; ref="$tag"
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          echo "building '${ref:-nothing}', release '${tag:-none}'"
+
   artifacts:
+    needs: resolve
+    if: needs.resolve.outputs.ref != ''
     strategy:
       fail-fast: false
       matrix:
@@ -39,6 +79,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.resolve.outputs.ref }}
       - uses: taiki-e/install-action@37f7c5781271959fb65b6b35224e28652ff2b63d # v2
         with:
           tool: cargo-auditable@0.7.5,cargo-cyclonedx@0.5.9
@@ -83,7 +125,11 @@ jobs:
           mkdir -p dist
           ext=""; [ "${{ runner.os }}" = "Windows" ] && ext=".exe"
           cp "target/${{ matrix.target }}/release/rerasure$ext" "dist/rerasure-${{ matrix.target }}$ext"
-          find crates -name '*.cdx.json' -exec cp {} dist/ \;
+          # Named per target: every job uploads to the same release, and the
+          # dependency list differs by platform.
+          find crates -name '*.cdx.json' | while read -r f; do
+            cp "$f" "dist/$(basename "$f" .cdx.json)-${{ matrix.target }}.cdx.json"
+          done
           cd dist && (sha256sum * > SHA256SUMS-${{ matrix.target }}.txt || shasum -a 256 * > SHA256SUMS-${{ matrix.target }}.txt)
 
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
@@ -91,7 +137,7 @@ jobs:
           subject-path: dist/rerasure-${{ matrix.target }}*
 
       - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
-        if: startsWith(github.ref, 'refs/tags/')
+        if: needs.resolve.outputs.tag != ''
         with:
+          tag_name: ${{ needs.resolve.outputs.tag }}
           files: dist/*
-          generate_release_notes: true

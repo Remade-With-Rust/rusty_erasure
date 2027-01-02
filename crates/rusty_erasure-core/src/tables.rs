@@ -97,6 +97,30 @@ pub fn init_tables(coeffs: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Bytes of table block an `update` of `rows` rows reads: up to and including
+/// the last row's table for source `vec_i`, rows being `k` tables of
+/// `table_bytes` apart. `None` when that does not fit a `usize`.
+///
+/// `k` and `vec_i` are bare numbers from the caller, with no slice behind them
+/// to keep them small, so the product must not wrap. This workspace builds with
+/// `overflow-checks`; a crate that depends on it normally does not, and there a
+/// wrapped product passed the length test and sent the kernels outside the
+/// table slice (0.4.5, fixed in 0.4.6).
+pub fn update_table_bytes(
+    rows: usize,
+    k: usize,
+    vec_i: usize,
+    table_bytes: usize,
+) -> Option<usize> {
+    let Some(last) = rows.checked_sub(1) else {
+        return Some(0);
+    };
+    last.checked_mul(k)?
+        .checked_add(vec_i)?
+        .checked_add(1)?
+        .checked_mul(table_bytes)
+}
+
 /// Multiply via an expanded table: `c*x` from `c`'s 32-byte table. The scalar
 /// mirror of what the SIMD kernels do per lane; tests pin it against
 /// [`gf::mul`] for every `(c, x)`.

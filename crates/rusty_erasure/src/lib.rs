@@ -155,10 +155,9 @@ pub mod compat {
     ///
     /// `k + p` may be up to 256 (that crate's limit).
     pub fn reed_solomon_erasure_matrix(k: usize, p: usize) -> Result<Matrix, MatrixError> {
-        let n = k + p;
-        if k == 0 || p == 0 || n > 256 {
+        let Some(n) = k.checked_add(p).filter(|&n| k > 0 && p > 0 && n <= 256) else {
             return Err(MatrixError::Dimensions { k, p });
-        }
+        };
         let mut v = alloc::vec![0u8; n * k];
         for r in 0..n {
             let mut acc: u8 = 1; // r^0 == 1, including r == 0
