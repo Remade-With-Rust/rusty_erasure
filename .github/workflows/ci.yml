@@ -94,6 +94,12 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: cargo test --workspace
       - run: cargo test -p rusty_erasure --no-default-features
+      # The profile our USERS build with. `overflow-checks` is a workspace
+      # setting, so a dependent crate does not get it; with it on, a size
+      # product that wraps panics here and reads out of bounds there.
+      - run: >
+          cargo test --release -p rusty_erasure-core -p rusty_erasure-accel -p rusty_erasure
+          --config profile.release.overflow-checks=false
 
   test-wasm:
     # Executes the SIMD128 kernels under wasmtime (M6), INCLUDING the fuzz

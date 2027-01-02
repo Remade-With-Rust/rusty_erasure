@@ -13,7 +13,7 @@ pub(crate) mod imp {
     use core::arch::wasm32::*;
     use core::sync::atomic::Ordering;
 
-    use rusty_erasure_core::tables::{TABLE_BYTES, nibble_table, table_mul};
+    use rusty_erasure_core::tables::{TABLE_BYTES, nibble_table, table_mul, update_table_bytes};
 
     use crate::ACCEL_CENSUS_BYTES;
     use crate::shape::{Shape, shape};
@@ -23,7 +23,10 @@ pub(crate) mod imp {
         let k = data.len();
         let len = out.first().map_or(0, |b| b.len());
         assert!(
-            gftbls.len() >= out.len() * k * TABLE_BYTES,
+            out.len()
+                .checked_mul(k)
+                .and_then(|n| n.checked_mul(TABLE_BYTES))
+                .is_some_and(|need| gftbls.len() >= need),
             "gftbls too short for {} rows x {} sources",
             out.len(),
             k
@@ -322,7 +325,8 @@ pub(crate) mod imp {
     ) {
         assert!(vec_i < k, "source index in range");
         assert!(
-            gftbls.len() >= ((outs.len().saturating_sub(1)) * k + vec_i + 1) * TABLE_BYTES,
+            update_table_bytes(outs.len(), k, vec_i, TABLE_BYTES)
+                .is_some_and(|need| gftbls.len() >= need),
             "gftbls too short"
         );
         for o in outs.iter() {

@@ -496,3 +496,31 @@ fn avx2_raid_shaped_encodes_match_scalar() {
 fn gfni_raid_shaped_encodes_match_scalar() {
     check_raid_shapes(Level::Gfni);
 }
+
+/// `Kernels::update` is a safe function, so a table slice too short for `k`
+/// must stop it whatever `k` is, including one whose product with the table
+/// size wraps back into range (see `tables::update_table_bytes`).
+#[test]
+#[cfg(panic = "unwind")]
+fn update_rejects_wrapping_k() {
+    let sets = [Level::Ssse3, Level::Avx2, Level::Gfni]
+        .into_iter()
+        .filter_map(kernels_at)
+        .chain([Kernels::scalar()]);
+    for set in sets {
+        let tables = (set.init)(&[7, 9, 11]);
+        let tb = set.table_bytes;
+        for k in [usize::MAX, usize::MAX / tb + 1, usize::MAX / (2 * tb) + 1] {
+            for rows in [2usize, 3, 5, 9] {
+                let src = [1u8; 64];
+                let run = std::panic::AssertUnwindSafe(|| {
+                    let mut out = vec![[0u8; 64]; rows];
+                    let mut r: Vec<&mut [u8]> = out.iter_mut().map(|x| &mut x[..]).collect();
+                    (set.update)(&tables[tb..], k, 0, &src, &mut r);
+                });
+                let stopped = std::panic::catch_unwind(run).is_err();
+                assert!(stopped, "{} k={k} rows={rows}", set.name);
+            }
+        }
+    }
+}

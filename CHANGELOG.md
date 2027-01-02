@@ -8,6 +8,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Security
+
+- **Fixed an out-of-bounds read reachable from safe code, present in 0.4.5
+  only.** `isal::ec_encode_data_update` and the `Kernels::update` function
+  pointers took a source count `k` with no slice behind it. In a build without
+  `overflow-checks`, which is the default for a crate that depends on this one,
+  a `k` near `usize::MAX / 64` or above wrapped the table-length check, and the
+  SIMD kernels then read outside the table slice: a crash, or parity computed
+  from neighbouring memory. `Coder` is not affected; it derives `k` from the
+  matrix. Callers that pass an attacker-controlled `k` should upgrade.
+- `isal::gf_vect_mad` with an out-of-range `vec_i`, and
+  `compat::reed_solomon_erasure_matrix` with dimensions that overflow, now
+  return errors in every build profile.
+- The test suite also runs without `overflow-checks` in CI, and a Kani proof
+  covers the size computation over the whole `usize` domain.
+
 Fewer instructions everywhere, and no shard length, parity count or checker
 left on a scalar path. **Encoded output is unchanged and remains byte-identical
 to Intel ISA-L** (902/902 full-grid cases replayed).

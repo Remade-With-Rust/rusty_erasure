@@ -113,7 +113,10 @@ fn check_encode(gftbls: &[u8], data: &[&[u8]], out: &[&mut [u8]], table_bytes: u
     let k = data.len();
     let len = out.first().map_or(0, |b| b.len());
     assert!(
-        gftbls.len() >= out.len() * k * table_bytes,
+        out.len()
+            .checked_mul(k)
+            .and_then(|n| n.checked_mul(table_bytes))
+            .is_some_and(|need| gftbls.len() >= need),
         "gftbls too short for {} rows x {} sources",
         out.len(),
         k
@@ -234,7 +237,7 @@ pub fn raid_check_kernels_at(level: Level) -> Option<crate::RaidCheckKernels> {
 pub(crate) mod imp {
     use super::*;
     use core::arch::x86_64::*;
-    use rusty_erasure_core::tables;
+    use rusty_erasure_core::tables::{self, update_table_bytes};
 
     use crate::shape::{Shape, shape};
 
@@ -1478,7 +1481,7 @@ pub(crate) mod imp {
     ) {
         assert!(vec_i < k, "source index in range");
         assert!(
-            gftbls.len() >= ((outs.len().saturating_sub(1)) * k + vec_i + 1) * tb,
+            update_table_bytes(outs.len(), k, vec_i, tb).is_some_and(|need| gftbls.len() >= need),
             "gftbls too short"
         );
         assert!(

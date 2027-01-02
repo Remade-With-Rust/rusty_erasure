@@ -18,7 +18,7 @@ use alloc::vec::Vec;
 use rusty_erasure_core::error::{CodeError, MatrixError};
 use rusty_erasure_core::kernel::Kernels;
 use rusty_erasure_core::matrix::invert_gauss_jordan;
-use rusty_erasure_core::tables::{TABLE_BYTES, nibble_table};
+use rusty_erasure_core::tables::{TABLE_BYTES, nibble_table, update_table_bytes};
 use rusty_erasure_core::{gf, matrix};
 
 /// The best kernel set consuming ISA-L NIBBLE-format tables — never GFNI,
@@ -142,12 +142,11 @@ pub fn ec_init_tables(k: usize, rows: usize, a: &[u8], gftbls: &mut [u8]) -> Res
 }
 
 fn tbl_at(gftbls: &[u8], index: usize) -> Result<&[u8; TABLE_BYTES], CodeError> {
-    let start = index * TABLE_BYTES;
-    gftbls
-        .get(start..start + TABLE_BYTES)
-        .and_then(|s| s.try_into().ok())
+    index
+        .checked_mul(TABLE_BYTES)
+        .and_then(|start| gftbls.get(start..)?.first_chunk())
         .ok_or(CodeError::ShardCount {
-            expected: index + 1,
+            expected: index.saturating_add(1),
             got: gftbls.len() / TABLE_BYTES,
         })
 }
@@ -272,7 +271,15 @@ pub fn ec_encode_data_update(
         return Ok(());
     }
     // The last row's table is the furthest one read.
-    tbl_at(gftbls, (rows - 1) * k + vec_i)?;
+    if update_table_bytes(rows, k, vec_i, TABLE_BYTES).is_none_or(|need| gftbls.len() < need) {
+        return Err(CodeError::ShardCount {
+            expected: k
+                .saturating_mul(rows - 1)
+                .saturating_add(vec_i)
+                .saturating_add(1),
+            got: gftbls.len() / TABLE_BYTES,
+        });
+    }
     let update = nibble_kernels().update;
     if coding.iter().all(|c| c.len() == len) {
         update(gftbls, k, vec_i, &data[..len], coding);
