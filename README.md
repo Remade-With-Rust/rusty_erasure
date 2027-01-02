@@ -204,7 +204,7 @@ rusty_erasure = "0.4"
 | [`rusty_erasure`](https://crates.io/crates/rusty_erasure) | [docs.rs](https://docs.rs/rusty_erasure) | the typed API and dispatch — start here |
 | [`rusty_erasure-core`](https://crates.io/crates/rusty_erasure-core) | [docs.rs](https://docs.rs/rusty_erasure-core) | GF math, matrices, scalar kernels (the oracle) |
 | [`rusty_erasure-accel`](https://crates.io/crates/rusty_erasure-accel) | [docs.rs](https://docs.rs/rusty_erasure-accel) | the SIMD kernels — the only unsafe crate |
-| [`rusty_erasure-cli`](https://crates.io/crates/rusty_erasure-cli) | [docs.rs](https://docs.rs/rusty_erasure-cli) | `rerasure`: encode / recover / verify / bench |
+| [`rusty_erasure-cli`](https://crates.io/crates/rusty_erasure-cli) | [docs.rs](https://docs.rs/rusty_erasure-cli) | `rerasure`: bench / census (encode, recover and verify are planned) |
 
 ## Quick start
 
@@ -252,8 +252,8 @@ Four layers, each with one job:
   crate exists at all.
 - **`rusty_erasure`** — the facade: the typed API, parameter validation, the
   ISA-L-named compat layer, and kernel dispatch resolved once at the surface.
-- **`rusty_erasure-cli`** — `rerasure`, consumer #1 of the API: every capability
-  is callable by the binary, a test and an agent before it is anything else.
+- **`rusty_erasure-cli`** — `rerasure`, the benchmark and the kernel-reach census.
+  File-level encode, recover and verify are planned.
 
 ## Benchmarking
 
