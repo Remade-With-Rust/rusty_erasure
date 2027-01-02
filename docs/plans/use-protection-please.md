@@ -18,8 +18,8 @@ sockets, writes no files, and keeps no secrets. Every C-gate is `N/A` for that r
 **Audit depth**: deep for supply chain, code level, dynamic analysis and lints (tools run,
 outputs below); survey for the release/ops gates that still need a tagged release to
 produce their artifacts.
-**Audited**: 2026-08-28 by Claude Fable 5 · partly re-examined 2027-01-01 (H-12, H-27, H-38,
-memory safety; see the audit log) · **Next review**: now due (issue #25)
+**Audited**: 2026-08-28 by Claude Fable 5 · tools re-run 2027-01-01 by
+Claude Opus 5.6 (see the audit log) · **Next review**: 2027-04-01
 
 > Source of truth for this unit's hardening status. The README's status table is
 > **generated from this file** — edit here, then run:
@@ -255,12 +255,17 @@ and are covered by the oracle, ASan and Miri layers instead.
   specification can carry the exact bug it exists to rule out. (3) Registering
   `cfg(kani)` had to go in `[workspace.lints.rust]`, not the crate's own table: the same
   override trap that had left the accel crate unlinted in pass one.
-- **2027-01-01 (quarterly, partial)** — Re-examined H-12, H-27, H-38 and the memory-safety
-  evidence; the other rows were not re-run and keep their dates. **Findings**: (1) an
+- **2027-01-01 (quarterly)** — Re-examined H-12, H-27, H-38 and the memory-safety evidence, and
+  re-ran the tools behind the rest; rows that rest on prose rather than a tool were not
+  rewritten. **Findings**: (1) an
   out-of-bounds read reachable from safe code in 0.4.5, in builds without
   `overflow-checks`. Every gate here had them on, because a workspace profile does not
   reach dependants. CI now also tests without them, and a Kani proof (14 harnesses)
   covers the size computation. (2) `recover_with` returned `Ok` with wrong bytes when the
   plan came from a coder on another kernel set, in every release. (3) The release
-  workflow had never run for a release. (4) ★ H-27 meets its 30 days. Still owed from
-  issue #25: deny, audit, vet, geiger, careful, semgrep and a hardening run.
+  workflow had never run for a release. (4) ★ H-27 meets its 30 days. **Tools, all clean**: `cargo deny check`; `cargo
+  audit --deny warnings` (44 dependencies); `cargo vet --locked` (35 audited, 2 exempted);
+  `cargo geiger` (core and facade without `unsafe`, all of it in accel); `cargo careful
+  test --workspace` (28 suites, 93 tests); `tools/run_semgrep.sh` (clean, 5 of 5 rules
+  live); `tools/verify_hardening.sh` (5 of 5). On Windows, `cargo vet` fails on a CRLF
+  checkout with a formatting message; use an LF checkout.
