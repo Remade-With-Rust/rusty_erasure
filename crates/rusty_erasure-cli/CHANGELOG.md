@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.6](https://github.com/Remade-With-Rust/rusty_erasure/compare/rusty_erasure-cli-v0.4.5...rusty_erasure-cli-v0.4.6) - 2027-01-02
+
+### Other
+
+- fix what the final review found; the shard format is unchanged
+- CLI shards: SHA-256 digests, and a format fit to be permanent
+- Fix what the pre-release review found
+- Close v1.0 blockers: CLI file verbs, a release workflow that runs, re-audit
+- Plan ten more veins; README: say what the CLI really does
+- 82,686 active installs
+- 79,641 active installs
+
 ## [0.4.5](https://github.com/Remade-With-Rust/rusty_erasure/compare/rusty_erasure-cli-v0.4.4...rusty_erasure-cli-v0.4.5) - 2026-12-17
 
 ### Other
