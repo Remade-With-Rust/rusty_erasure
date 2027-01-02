@@ -24,9 +24,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - The test suite also runs without `overflow-checks` in CI, and a Kani proof
   covers the size computation over the whole `usize` domain.
 
+## [0.4.5] — 2026-12-17
+
 Fewer instructions everywhere, and no shard length, parity count or checker
 left on a scalar path. **Encoded output is unchanged and remains byte-identical
 to Intel ISA-L** (902/902 full-grid cases replayed).
+
+### Fixed (every release so far)
+
+- **`recover_with` could return `Ok` with wrong bytes.** A `DecodePlan` built by
+  one `Coder` and used with another on a different kernel set (say `Coder::new`,
+  which is scalar, and the facade's `coder()`) was read in the wrong table
+  format, or panicked. A plan now carries the kernel set it was built for.
+- `recover(.., &[], ..)`, rebuilding whatever is missing when nothing is,
+  panicked on every SIMD kernel set. It is now a no-op, as it was on scalar.
+- `recover_with` names the right shard when an output buffer has the wrong
+  length, and refuses a plan made for another `k`.
 
 ### Performance
 

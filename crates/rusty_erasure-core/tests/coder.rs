@@ -343,3 +343,46 @@ fn misuse_is_typed_errors_never_panics() {
     // Coder::new with no parity rows.
     assert!(Coder::new(Matrix::from_bytes(3, 3, vec![0; 9]).unwrap()).is_err());
 }
+
+/// "Rebuild whatever is missing" when nothing is: a no-op, not an error.
+#[test]
+fn rebuilding_nothing_is_ok() {
+    let c = Coder::new(Matrix::cauchy(3, 2).expect("dims")).expect("coder");
+    let shard = [5u8; 40];
+    let shards = [Some(&shard[..]); 5];
+    assert_eq!(c.recover(&shards, &[], &mut []), Ok(()));
+    let plan = c.decode_plan(&[true; 5], &[]).expect("plan");
+    assert_eq!(c.recover_with(&plan, &shards, &mut []), Ok(()));
+}
+
+/// A plan for another geometry is refused, and a bad output length is reported
+/// under the shard it belongs to.
+#[test]
+fn recover_with_reports_misuse() {
+    let c = Coder::new(Matrix::cauchy(3, 3).expect("dims")).expect("coder");
+    let other = Coder::new(Matrix::cauchy(4, 2).expect("dims")).expect("coder");
+    let shard = [5u8; 40];
+    let shards = [
+        Some(&shard[..]),
+        None,
+        Some(&shard),
+        Some(&shard),
+        None,
+        Some(&shard),
+    ];
+    let present = shards.map(|s| s.is_some());
+    let plan = other.decode_plan(&present, &[1]).expect("plan");
+    assert!(
+        c.recover_with(&plan, &shards, &mut [&mut [0u8; 40]])
+            .is_err()
+    );
+
+    let plan = c.decode_plan(&present, &[1, 4]).expect("plan");
+    let got = c.recover_with(&plan, &shards, &mut [&mut [0u8; 40], &mut [0u8; 39]]);
+    let want = CodeError::ShardLength {
+        index: 4,
+        expected: 40,
+        got: 39,
+    };
+    assert_eq!(got, Err(want.into()));
+}

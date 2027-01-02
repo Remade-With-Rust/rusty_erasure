@@ -110,6 +110,9 @@ pub fn kernels_at(level: Level) -> Option<Kernels> {
 /// asserts run once per call, not per element.
 #[cfg(target_arch = "x86_64")]
 fn check_encode(gftbls: &[u8], data: &[&[u8]], out: &[&mut [u8]], table_bytes: usize) -> usize {
+    if out.is_empty() {
+        return 0; // no rows: no work, and no length to hold the sources to
+    }
     let k = data.len();
     let len = out.first().map_or(0, |b| b.len());
     assert!(
