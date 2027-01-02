@@ -33,7 +33,5 @@ itself counts 16,987 on (10,4), as before.
   fields and no `#[non_exhaustive]`, so no kernel can ever be added to it. An
   in-register `verify` needs one. The same goes for the `RaidKernels` and
   `RaidCheckKernels` tuples. Changing them is breaking, so it has to come first.
-- **H-12 and H-38 (SBOM, provenance).** `release.yml` is repaired to follow
-  release-plz. The next release has to prove it.
 - **The profile gap.** Until this branch, no gate built without
   `overflow-checks`, which is how dependants build. Fuzzing and Miri still do not.
