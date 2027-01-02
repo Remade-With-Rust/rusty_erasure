@@ -160,8 +160,8 @@ fn damaged_headers_never_panic() {
     assert_eq!(run(&["encode", "--in", s(&file), "--out", s(&shards)]).0, 0);
     let path = shards.join("a.001.shard");
     let good = fs::read(&path).expect("shard");
-    let mut cases: Vec<Vec<u8>> = [0, 7, 63, 64, 70].map(|n| good[..n].to_vec()).to_vec();
-    for i in 0..64 {
+    let mut cases: Vec<Vec<u8>> = [0, 7, 127, 128, 130].map(|n| good[..n].to_vec()).to_vec();
+    for i in 0..128 {
         let mut c = good.clone();
         c[i] ^= 0xFF;
         cases.push(c);
@@ -169,19 +169,54 @@ fn damaged_headers_never_panic() {
     for c in cases {
         fs::write(&path, &c).expect("write");
         let (rc, out) = run(&["verify", "--shards", s(&shards)]);
+        // A changed format byte is seen to be damage, not a newer format.
         assert!(rc == 1 && !out.contains("panicked"), "{out}");
     }
 }
 
-/// Recomputes a header's own checksum. Written out here on purpose: it pins the
-/// on-disk format independently of the code under test.
+#[path = "../src/sha256.rs"]
+mod sha256;
+
+/// Recomputes a header's own seal, after changing a field.
 fn seal(shard: &mut [u8]) {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for w in shard[..56].as_chunks::<8>().0 {
-        h = (h ^ u64::from_le_bytes(*w)).wrapping_mul(0x100_0000_01b3);
-        h ^= h >> 32;
-    }
-    shard[56..64].copy_from_slice(&h.to_le_bytes());
+    let own = sha256::Sha256::of(&shard[..120]);
+    shard[120..128].copy_from_slice(&own[..8]);
+}
+
+/// The format is permanent: this is what 0.4.6 writes for a known file, field by
+/// field, with digests from `sha256sum`.
+#[test]
+fn format_1_is_pinned() {
+    let d = dir("pinned");
+    fs::write(d.join("abc"), b"abc").expect("write");
+    let (rc, out) = run(&[
+        "encode",
+        "--in",
+        s(&d.join("abc")),
+        "--out",
+        s(&d),
+        "--k",
+        "1",
+        "--p",
+        "2",
+        "--matrix",
+        "rs",
+    ]);
+    assert_eq!(rc, 0, "{out}");
+    let b = fs::read(d.join("abc.002.shard")).expect("shard");
+    let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    let hex: String = b.iter().map(|b| format!("{b:02x}")).collect();
+    // k = 1, Vandermonde: every parity shard is a copy of the data.
+    assert_eq!(
+        hex[..240],
+        format!(
+            "52455241535552450101010202000000{:016x}{:016}{abc}{abc}{:048}",
+            3u64.swap_bytes(),
+            0,
+            0
+        )
+    );
+    assert_eq!(&b[128..], b"abc");
 }
 
 /// Encodes 5000 bytes as 4 + 2 and returns (file, shard directory).
@@ -200,11 +235,12 @@ fn an_interrupted_recover_does_not_block_the_next() {
     let lost = shards.join("a.001.shard");
     let good = fs::read(&lost).expect("shard");
     fs::remove_file(&lost).expect("rm");
-    fs::write(shards.join("a.001.shard.tmp"), b"half a shard").expect("write");
+    fs::write(shards.join("a.001.tmp0"), b"half a shard").expect("write");
     let (rc, out) = run(&["recover", "--shards", s(&shards)]);
     assert_eq!(rc, 0, "{out}");
     assert_eq!(fs::read(&lost).expect("shard"), good);
-    assert_eq!(fs::read_dir(&shards).expect("dir").count(), 6);
+    // The leftover is stepped over, and this run leaves none of its own.
+    assert_eq!(fs::read_dir(&shards).expect("dir").count(), 7);
 }
 
 #[test]
@@ -242,7 +278,7 @@ fn verify_compares_with_the_original_file() {
     for i in 0..6 {
         let path = shards.join(format!("a.{i:03}.shard"));
         let mut b = fs::read(&path).expect("shard");
-        b[24] ^= 1; // the recorded checksum of the original file
+        b[32] ^= 1; // the recorded digest of the original file
         seal(&mut b);
         fs::write(&path, b).expect("write");
     }
@@ -252,15 +288,119 @@ fn verify_compares_with_the_original_file() {
 
 #[test]
 fn a_newer_format_is_refused_not_overwritten() {
-    let (_, shards) = sample("newer");
-    let path = shards.join("a.001.shard");
-    let mut b = fs::read(&path).expect("shard");
-    b[8] = 2;
-    seal(&mut b);
-    fs::write(&path, &b).expect("write");
+    // Another format, whatever its seal; and format 1 with a field we do not know.
+    for (at, value, sealed) in [(8, 2, true), (8, 2, false), (13, 1, true), (100, 9, true)] {
+        let (_, shards) = sample("newer");
+        let path = shards.join("a.001.shard");
+        let mut b = fs::read(&path).expect("shard");
+        b[at] = value;
+        if sealed {
+            seal(&mut b);
+        } else {
+            b[120..128].fill(0x77);
+        }
+        fs::write(&path, &b).expect("write");
+        let (rc, out) = run(&["recover", "--shards", s(&shards)]);
+        assert!(rc == 2 && out.contains("newer version"), "{at}: {out}");
+        assert_eq!(fs::read(&path).expect("shard"), b);
+    }
+}
+
+/// The first format had a homemade checksum that this change slipped through:
+/// the top bit of bytes 7, 11 and 15, a sign flip of three neighbouring floats.
+#[test]
+fn shards_of_similar_files_do_not_mix() {
+    let d = dir("similar");
+    let mut data = bytes(16384);
+    let (a, b) = (d.join("one/m"), d.join("two/m"));
+    for p in [&a, &b] {
+        fs::create_dir_all(p.parent().expect("dir")).expect("mkdir");
+        fs::write(p, &data).expect("write");
+        for i in [167, 171, 175] {
+            data[i] ^= 0x80;
+        }
+        assert_eq!(
+            run(&["encode", "--in", s(p), "--out", s(&p.with_file_name("s"))]).0,
+            0
+        );
+    }
+    fs::copy(d.join("two/s/m.000.shard"), d.join("one/s/m.000.shard")).expect("cp");
+    let (rc, out) = run(&[
+        "recover",
+        "--shards",
+        s(&d.join("one/s")),
+        "--out",
+        s(&d.join("o")),
+    ]);
+    assert!(rc == 2 && out.contains("more than one file"), "{out}");
+}
+
+#[test]
+fn output_is_kept_apart_from_shards() {
+    let (_, shards) = sample("apart");
+    let lost = shards.join("a.002.shard");
+    fs::remove_file(&lost).expect("rm");
+    for name in ["a.002.shard", "new.SHARD"] {
+        let out = shards.join(name);
+        assert_eq!(
+            run(&["recover", "--shards", s(&shards), "--out", s(&out)]).0,
+            2
+        );
+        assert!(!out.exists());
+    }
+    // A plain name there is fine, and no work file is left.
+    let out = shards.join("whole");
+    assert_eq!(
+        run(&["recover", "--shards", s(&shards), "--out", s(&out)]).0,
+        0
+    );
+    assert_eq!(fs::read(out).expect("file"), bytes(5000));
+    assert_eq!(fs::read_dir(&shards).expect("dir").count(), 7);
+}
+
+#[test]
+fn a_full_set_is_healthy_beside_a_bad_file() {
+    let (_, shards) = sample("beside");
+    fs::write(shards.join("old.shard"), b"junk").expect("write");
+    for verb in ["verify", "recover", "verify"] {
+        let (rc, out) = run(&[verb, "--shards", s(&shards)]);
+        assert!(
+            rc == 0 && out.contains("can be deleted: old.shard"),
+            "{verb}: {out}"
+        );
+    }
+}
+
+/// Any name encode accepts, recover can rebuild.
+#[test]
+fn long_names_can_be_recovered() {
+    let d = dir("long");
+    let mut done = 0;
+    for n in [200usize, 241, 243, 245, 246] {
+        let file = d.join("x".repeat(n));
+        let shards = d.join(n.to_string());
+        if fs::write(&file, bytes(500)).is_err() {
+            continue;
+        }
+        if run(&["encode", "--in", s(&file), "--out", s(&shards)]).0 == 0 {
+            let lost = shards.join(format!("{}.003.shard", "x".repeat(n)));
+            fs::remove_file(lost).expect("rm");
+            let (rc, out) = run(&["recover", "--shards", s(&shards)]);
+            assert_eq!(rc, 0, "{n}: {out}");
+            done += 1;
+        }
+    }
+    assert!(done > 0);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_good_shard_is_recognised_whatever_its_case() {
+    let (_, shards) = sample("case");
+    fs::remove_file(shards.join("a.002.shard")).expect("rm");
+    fs::rename(shards.join("a.003.shard"), shards.join("A.002.shard")).expect("mv");
     let (rc, out) = run(&["recover", "--shards", s(&shards)]);
-    assert!(rc == 2 && out.contains("newer version"), "{out}");
-    assert_eq!(fs::read(&path).expect("shard"), b);
+    assert!(rc == 2 && out.contains("holds shard 3"), "{out}");
 }
 
 #[test]

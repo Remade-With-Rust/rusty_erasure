@@ -6,6 +6,7 @@
 static ALLOC: rusty_erasure_alloc::HouseAllocator = rusty_erasure_alloc::house_allocator();
 
 mod files;
+mod sha256;
 
 use std::collections::HashMap;
 use std::ffi::OsString;

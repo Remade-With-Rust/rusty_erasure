@@ -27,9 +27,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Added
 
 - **`rerasure encode`, `recover` and `verify` work on files.** They printed "not
-  built yet". Files are streamed, shards carry checksums, damaged shards are
-  found and rebuilt, and nothing existing is overwritten except a shard being
-  repaired. The checksums catch accidents, not tampering.
+  built yet". Files are streamed, shards carry SHA-256 digests, damaged shards
+  are found and rebuilt, and nothing existing is overwritten except a shard
+  being repaired. The digests catch accidents, not tampering. The shard format
+  is documented at the top of `crates/rusty_erasure-cli/src/files.rs`.
 - `tables::update_table_bytes`.
 
 ### Fixed (also in 0.4.4 and, as far as we know, earlier)

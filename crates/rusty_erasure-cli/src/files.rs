@@ -1,78 +1,45 @@
 //! File-level `encode`, `recover` and `verify`.
 //!
-//! A file becomes `k + p` shard files: a 64-byte header, then the payload. Data
+//! A file becomes `k + p` shard files: a 128-byte header, then the payload. Data
 //! shard `j` is the `j`-th contiguous `shard_len` bytes of the file, zero-padded
 //! at the end, so the payloads of the first `k` shards concatenate to the file.
 //! Everything is streamed in blocks: memory is `(k + p)` blocks, not the file.
 //!
-//! The checksums catch accidents (a flipped bit, a truncated copy, shards of two
-//! files mixed up). They are not a MAC and say nothing about tampering.
+//! # Shard format 1 (integers little-endian)
+//!
+//! | bytes | content |
+//! |---|---|
+//! | 0..8 | `RERASURE` |
+//! | 8 | format, 1 |
+//! | 9 | matrix: 0 Cauchy, 1 Vandermonde |
+//! | 10, 11, 12 | `k`, `p`, index of this shard |
+//! | 16..24 | length of the original file |
+//! | 32..64 | SHA-256 of the original file |
+//! | 64..96 | SHA-256 of this shard's payload |
+//! | 120..128 | first 8 bytes of the SHA-256 of bytes 0..120 |
+//!
+//! Everything else is zero; a reader refuses a valid header where it is not.
+//! `shard_len` is the file length divided by `k`, rounded up.
+//!
+//! The digests catch accidents: flipped bits, truncated copies, shards of two
+//! files mixed up. They are not signed, so they do not stop someone who can
+//! rewrite a whole shard.
 
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use rusty_erasure::{Coder, Matrix, coder};
 
+use crate::sha256::{Digest, Sha256};
+
 const MAGIC: &[u8; 8] = b"RERASURE";
 const VERSION: u8 = 1;
-const HEADER: usize = 64;
+const HEADER: usize = 128;
+const SEALED: usize = 120;
 const BLOCK: usize = 1 << 18;
 const EXT: &str = "shard";
 const NEWER: &str = "made by a newer version of this tool";
-
-/// FNV-1a over little-endian 64-bit words, left-over bytes one at a time. The
-/// result does not depend on how the input was split between calls. Each step
-/// is a bijection, so a change confined to one word is always seen.
-#[derive(Clone, Copy)]
-struct Sum {
-    state: u64,
-    held: [u8; 8],
-    n: usize,
-}
-
-impl Sum {
-    const fn new() -> Self {
-        Self {
-            state: 0xcbf2_9ce4_8422_2325,
-            held: [0; 8],
-            n: 0,
-        }
-    }
-    fn of(bytes: &[u8]) -> u64 {
-        let mut s = Self::new();
-        s.add(bytes);
-        s.finish()
-    }
-    fn add(&mut self, mut bytes: &[u8]) {
-        if self.n > 0 {
-            let take = bytes.len().min(8 - self.n);
-            self.held[self.n..self.n + take].copy_from_slice(&bytes[..take]);
-            self.n += take;
-            bytes = &bytes[take..];
-            if self.n < 8 {
-                return;
-            }
-            self.mix(u64::from_le_bytes(self.held));
-        }
-        let (words, tail) = bytes.as_chunks::<8>();
-        for w in words {
-            self.mix(u64::from_le_bytes(*w));
-        }
-        self.held[..tail.len()].copy_from_slice(tail);
-        self.n = tail.len();
-    }
-    fn finish(mut self) -> u64 {
-        for i in 0..self.n {
-            self.mix(u64::from(self.held[i]));
-        }
-        self.state
-    }
-    fn mix(&mut self, v: u64) {
-        self.state = (self.state ^ v).wrapping_mul(0x0000_0100_0000_01b3);
-        self.state ^= self.state >> 32;
-    }
-}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Set {
@@ -80,8 +47,8 @@ struct Set {
     k: u8,
     p: u8,
     file_len: u64,
-    /// Checksum of the original file: also what ties shards to one encode.
-    file_sum: u64,
+    /// Digest of the original file: also what ties shards to one encode.
+    file_sum: Digest,
 }
 
 impl Set {
@@ -100,7 +67,7 @@ impl Set {
         };
         coder(m.map_err(|e| e.to_string())?).map_err(|e| e.to_string())
     }
-    fn header(&self, index: usize, sum: u64) -> [u8; HEADER] {
+    fn header(&self, index: usize, sum: Digest) -> [u8; HEADER] {
         let mut h = [0u8; HEADER];
         h[..8].copy_from_slice(MAGIC);
         h[8..13].copy_from_slice(&[
@@ -111,35 +78,50 @@ impl Set {
             index as u8, // k + p <= 255, enforced by the matrix
         ]);
         h[16..24].copy_from_slice(&self.file_len.to_le_bytes());
-        h[24..32].copy_from_slice(&self.file_sum.to_le_bytes());
-        h[32..40].copy_from_slice(&sum.to_le_bytes());
-        let own = Sum::of(&h[..56]);
-        h[56..].copy_from_slice(&own.to_le_bytes());
+        h[32..64].copy_from_slice(&self.file_sum);
+        h[64..96].copy_from_slice(&sum);
+        let own = Sha256::of(&h[..SEALED]);
+        h[SEALED..].copy_from_slice(&own[..HEADER - SEALED]);
         h
     }
-    fn parse(h: &[u8; HEADER]) -> Result<(Self, usize, u64), String> {
-        let word = |at: usize| u64::from_le_bytes(h[at..at + 8].try_into().expect("8 bytes"));
+    fn parse(h: &[u8; HEADER]) -> Result<(Self, usize, Digest), String> {
         if &h[..8] != MAGIC {
             return Err("not a shard file".into());
         }
-        if Sum::of(&h[..56]) != word(56) {
+        let sealed = |h: &[u8; HEADER]| Sha256::of(&h[..SEALED])[..8] == h[SEALED..];
+        if h[8] != VERSION {
+            // A newer format may seal its header differently, so its own seal
+            // proves nothing. But if this one is right once the format byte
+            // reads 1, that byte is simply damaged.
+            let mut as_ours = *h;
+            as_ours[8] = VERSION;
+            return Err(if sealed(&as_ours) {
+                "damaged header".into()
+            } else {
+                format!("{NEWER} (format {})", h[8])
+            });
+        }
+        if !sealed(h) {
             return Err("damaged header".into());
         }
-        if h[8] != VERSION {
-            return Err(format!("{NEWER} (format {})", h[8]));
-        }
+        let digest = |at: usize| *h[at..].first_chunk::<32>().expect("inside the header");
         let set = Self {
             vandermonde: h[9] == 1,
             k: h[10],
             p: h[11],
-            file_len: word(16),
-            file_sum: word(24),
+            file_len: u64::from_le_bytes(*h[16..].first_chunk().expect("inside the header")),
+            file_sum: digest(32),
         };
         let index = usize::from(h[12]);
-        if set.k == 0 || set.p == 0 || set.n() > 255 || index >= set.n() || h[9] > 1 {
+        if set.k == 0 || set.p == 0 || set.n() > 255 || index >= set.n() {
             return Err("impossible header".into());
         }
-        Ok((set, index, word(32)))
+        // Sealed and sane, yet saying something this version does not know.
+        let zero = [&h[13..16], &h[24..32], &h[96..SEALED]];
+        if h[9] > 1 || zero.iter().any(|z| z.iter().any(|&b| b != 0)) {
+            return Err(format!("{NEWER} (unknown fields)"));
+        }
+        Ok((set, index, digest(64)))
     }
 }
 
@@ -147,15 +129,40 @@ fn at<T>(path: &Path, r: std::io::Result<T>) -> Result<T, String> {
     r.map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// Create a file that must not exist yet.
 fn create_new(path: &Path) -> Result<File, String> {
-    at(
-        path,
-        File::options()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(path),
-    )
+    let mut how = File::options();
+    how.read(true).write(true).create_new(true);
+    how.open(path).map_err(|e| match e.kind() {
+        ErrorKind::AlreadyExists => format!(
+            "{} already exists; nothing is overwritten (delete it if an earlier run was \
+             interrupted)",
+            path.display()
+        ),
+        _ => format!("{}: {e}", path.display()),
+    })
+}
+
+/// Create a work file beside `target`. Leftovers of interrupted runs are stepped
+/// over, not deleted: they might be someone's. For a shard the name is no longer
+/// than the shard's own.
+fn create_temp(target: &Path) -> Result<(File, PathBuf), String> {
+    let shard = target.extension().is_some_and(|e| e == EXT);
+    let mut last = String::new();
+    for n in 0..10 {
+        let path = if shard {
+            target.with_extension(format!("tmp{n}"))
+        } else {
+            let mut name = target.as_os_str().to_owned();
+            name.push(format!(".tmp{n}"));
+            PathBuf::from(name)
+        };
+        match create_new(&path) {
+            Ok(file) => return Ok((file, path)),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
 }
 
 /// Block lengths covering `len` bytes.
@@ -164,10 +171,10 @@ fn blocks(len: u64) -> impl Iterator<Item = usize> {
         .map(move |i| (len - i * BLOCK as u64).min(BLOCK as u64) as usize)
 }
 
-fn sum_file(path: &Path) -> Result<(u64, u64), String> {
+fn sum_file(path: &Path) -> Result<(u64, Digest), String> {
     let mut f = at(path, File::open(path))?;
     let len = at(path, f.metadata())?.len();
-    let (mut sum, mut buf) = (Sum::new(), vec![0u8; BLOCK]);
+    let (mut sum, mut buf) = (Sha256::new(), vec![0u8; BLOCK]);
     for n in blocks(len) {
         at(path, f.read_exact(&mut buf[..n]))?;
         sum.add(&buf[..n]);
@@ -175,11 +182,11 @@ fn sum_file(path: &Path) -> Result<(u64, u64), String> {
     Ok((len, sum.finish()))
 }
 
-/// Checksum of the original file as the data shards hold it. Every shard can be
+/// Digest of the original file as the data shards hold it. Every shard can be
 /// intact and the parity consistent while the set restores something else: that
 /// is what a file modified during `encode` leaves behind.
-fn data_sum<P: AsRef<Path>>(set: &Set, data: &[P]) -> Result<u64, String> {
-    let (mut sum, mut buf) = (Sum::new(), vec![0u8; BLOCK]);
+fn data_sum<P: AsRef<Path>>(set: &Set, data: &[P]) -> Result<Digest, String> {
+    let (mut sum, mut buf) = (Sha256::new(), vec![0u8; BLOCK]);
     let mut left = set.file_len;
     for path in data {
         let path = path.as_ref();
@@ -238,7 +245,7 @@ pub fn encode(
             files.push(file);
         }
         let mut src = at(input, File::open(input))?;
-        let mut sums = vec![Sum::new(); k + p];
+        let mut sums = vec![Sha256::new(); k + p];
         let mut bufs = vec![vec![0u8; BLOCK]; k + p];
         let mut pos = 0u64;
         for n in blocks(set.shard_len()) {
@@ -263,7 +270,7 @@ pub fn encode(
         }
         for (i, (f, path)) in files.iter_mut().zip(&paths).enumerate() {
             at(path, f.rewind())?;
-            at(path, f.write_all(&set.header(i, sums[i].finish())))?;
+            at(path, f.write_all(&set.header(i, sums[i].clone().finish())))?;
             at(path, f.sync_all())?;
         }
         if data_sum(&set, &paths[..k])? != file_sum {
@@ -289,13 +296,30 @@ pub fn encode(
     ))
 }
 
-/// The shards found in a directory: the good ones by index, and what is wrong
-/// with the rest.
+/// The shards found in a directory: the good ones by index, and the shard files
+/// that are not usable, as (name, reason).
 struct Found {
     set: Set,
     stem: String,
     good: Vec<Option<PathBuf>>,
-    notes: Vec<String>,
+    strays: Vec<(String, String)>,
+}
+
+impl Found {
+    fn lost(&self) -> Vec<usize> {
+        (0..self.good.len())
+            .filter(|&i| self.good[i].is_none())
+            .collect()
+    }
+    /// One line for each thing wrong.
+    fn report(&self) -> String {
+        let strays = self.strays.iter().map(|(n, why)| format!("\n  {n}: {why}"));
+        let lost = self.lost();
+        let lost = lost
+            .iter()
+            .map(|i| format!("\n  shard {i}: missing or damaged"));
+        strays.chain(lost).collect()
+    }
 }
 
 fn scan(dir: &Path) -> Result<Found, String> {
@@ -305,7 +329,7 @@ fn scan(dir: &Path) -> Result<Found, String> {
     names.retain(|p| p.extension().is_some_and(|e| e == EXT));
     names.sort();
     let mut found: Option<Found> = None;
-    let mut notes = Vec::new();
+    let mut strays = Vec::new();
     for path in names {
         let name = path
             .file_name()
@@ -315,13 +339,13 @@ fn scan(dir: &Path) -> Result<Found, String> {
         match check(&path) {
             // Never treated as damage: recover would write over it.
             Err(why) if why.starts_with(NEWER) => return Err(format!("{name}: {why}")),
-            Err(why) => notes.push(format!("{name}: {why}")),
+            Err(why) => strays.push((name, why)),
             Ok((set, index)) => {
                 let f = found.get_or_insert_with(|| Found {
                     set,
                     stem: String::new(),
                     good: vec![None; set.n()],
-                    notes: Vec::new(),
+                    strays: Vec::new(),
                 });
                 if f.set != set {
                     return Err(format!(
@@ -341,19 +365,14 @@ fn scan(dir: &Path) -> Result<Found, String> {
         }
     }
     let mut f = found.ok_or_else(|| format!("no usable shards in {}", dir.display()))?;
-    f.notes = notes;
+    f.strays = strays;
     if f.stem.is_empty() {
         f.stem = "recovered".to_string();
-    }
-    for (i, g) in f.good.iter().enumerate() {
-        if g.is_none() {
-            f.notes.push(format!("shard {i}: missing or damaged"));
-        }
     }
     Ok(f)
 }
 
-/// Header, size and payload checksum of one shard file.
+/// Header, size and payload digest of one shard file.
 fn check(path: &Path) -> Result<(Set, usize), String> {
     let io = |e: std::io::Error| e.to_string();
     let mut f = File::open(path).map_err(io)?;
@@ -365,7 +384,7 @@ fn check(path: &Path) -> Result<(Set, usize), String> {
     if len != set.shard_len() {
         return Err(format!("payload is {len} bytes, not {}", set.shard_len()));
     }
-    let (mut sum, mut buf) = (Sum::new(), vec![0u8; BLOCK]);
+    let (mut sum, mut buf) = (Sha256::new(), vec![0u8; BLOCK]);
     for n in blocks(len) {
         f.read_exact(&mut buf[..n]).map_err(io)?;
         sum.add(&buf[..n]);
@@ -383,17 +402,41 @@ pub fn recover(dir: &Path, out: Option<&Path>) -> Result<String, String> {
     let (k, n) = (usize::from(f.set.k), f.set.n());
     let have = f.good.iter().flatten().count();
     if have < k {
-        return Err(format!(
-            "only {have} good shards, {k} needed\n  {}",
-            f.notes.join("\n  ")
-        ));
+        return Err(format!("only {have} good shards, {k} needed{}", f.report()));
     }
-    let lost: Vec<usize> = (0..n).filter(|&i| f.good[i].is_none()).collect();
+    let lost = f.lost();
+    if let Some(path) = out {
+        if at(path, path.try_exists())? {
+            return Err(format!(
+                "{} already exists; nothing is overwritten",
+                path.display()
+            ));
+        }
+        // It would be taken for a shard, or be one of those about to be written.
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+        let beside =
+            fs::canonicalize(parent.unwrap_or(Path::new("."))).ok() == fs::canonicalize(dir).ok();
+        if beside
+            && path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case(EXT))
+        {
+            return Err(format!(
+                "{}: a shard's name, among the shards",
+                path.display()
+            ));
+        }
+    }
     // The header says which shard a file is; the name says where a rebuilt one
     // goes. When a good shard was renamed those can collide.
     for &i in &lost {
         let to = dir.join(shard_name(&f.stem, i));
-        if let Some(held) = f.good.iter().position(|g| g.as_deref() == Some(&to)) {
+        // Resolved, because names may differ and still be one file (case).
+        let there = fs::canonicalize(&to).ok();
+        let same = |g: &Option<PathBuf>| {
+            there.is_some() && g.as_ref().and_then(|g| fs::canonicalize(g).ok()) == there
+        };
+        if let Some(held) = f.good.iter().position(same) {
             return Err(format!(
                 "{} holds shard {held}, not {i}; rename it to {} first",
                 to.display(),
@@ -404,10 +447,6 @@ pub fn recover(dir: &Path, out: Option<&Path>) -> Result<String, String> {
     let c = f.set.coder()?;
     let present: Vec<bool> = f.good.iter().map(Option::is_some).collect();
     let plan = c.decode_plan(&present, &lost).map_err(|e| e.to_string())?;
-    let temp: Vec<PathBuf> = lost
-        .iter()
-        .map(|&i| dir.join(format!("{}.tmp", shard_name(&f.stem, i))))
-        .collect();
     let mut made: Vec<PathBuf> = Vec::new();
     let done = (|| {
         let mut files: Vec<Option<(File, &Path)>> = Vec::with_capacity(n);
@@ -421,24 +460,21 @@ pub fn recover(dir: &Path, out: Option<&Path>) -> Result<String, String> {
                 None => None,
             });
         }
-        let mut fresh = Vec::with_capacity(lost.len());
-        for path in &temp {
-            // Left by a recover that was interrupted; never anyone's data.
-            let _ = fs::remove_file(path);
-            let mut file = create_new(path)?;
+        let (mut fresh, mut temp) = (Vec::new(), Vec::new());
+        for &i in &lost {
+            let (mut file, path) = create_temp(&dir.join(shard_name(&f.stem, i)))?;
             made.push(path.clone());
-            at(path, file.write_all(&[0; HEADER]))?;
+            at(&path, file.write_all(&[0; HEADER]))?;
             fresh.push(file);
+            temp.push(path);
         }
-        let mut whole = match out {
-            Some(path) => {
-                let file = create_new(path)?;
-                made.push(path.to_path_buf());
-                Some((file, path))
-            }
-            None => None,
-        };
-        let mut sums = vec![Sum::new(); lost.len()];
+        let mut whole = None;
+        if let Some(out) = out {
+            let (file, path) = create_temp(out)?;
+            made.push(path.clone());
+            whole = Some((file, path));
+        }
+        let mut sums = vec![Sha256::new(); lost.len()];
         let mut bufs = vec![vec![0u8; BLOCK]; n];
         let mut built = vec![vec![0u8; BLOCK]; lost.len()];
         let mut pos = 0u64;
@@ -478,31 +514,44 @@ pub fn recover(dir: &Path, out: Option<&Path>) -> Result<String, String> {
         }
         for (((&i, file), s), path) in lost.iter().zip(&mut fresh).zip(&sums).zip(&temp) {
             at(path, file.rewind())?;
-            at(path, file.write_all(&f.set.header(i, s.finish())))?;
+            at(path, file.write_all(&f.set.header(i, s.clone().finish())))?;
             at(path, file.sync_all())?;
         }
-        if let Some((file, path)) = whole {
+        if let Some((file, path)) = &whole {
             at(path, file.sync_all())?;
-            drop(file);
             if sum_file(path)? != (f.set.file_len, f.set.file_sum) {
-                return Err("the rebuilt file does not match its checksum".to_string());
+                return Err("the rebuilt file does not match its digest".to_string());
             }
         }
-        Ok(())
-    })();
-    if let Err(e) = done {
-        for path in made {
-            let _ = fs::remove_file(path);
+        if let (Some((file, path)), Some(out)) = (whole, out) {
+            drop(file);
+            // Only now does the file get its name, so a file of that name is whole.
+            if at(out, out.try_exists())? {
+                return Err(format!("{} appeared meanwhile", out.display()));
+            }
+            at(out, fs::rename(path, out))?;
         }
-        return Err(e);
-    }
+        Ok(temp)
+    })();
+    let temp = match done {
+        Ok(temp) => temp,
+        Err(e) => {
+            for path in made {
+                let _ = fs::remove_file(path);
+            }
+            return Err(e);
+        }
+    };
     // Good bytes are on disk before a damaged shard is replaced.
     let mut failed = Vec::new();
+    let mut strays = f.strays;
     for (&i, path) in lost.iter().zip(&temp) {
         let to = dir.join(shard_name(&f.stem, i));
         if let Err(e) = fs::rename(path, &to) {
             failed.push(format!("{}: {e}", to.display()));
             let _ = fs::remove_file(path);
+        } else {
+            strays.retain(|(name, _)| *name != shard_name(&f.stem, i));
         }
     }
     let file = out.map_or(String::new(), |o| format!("; wrote {}", o.display()));
@@ -514,9 +563,18 @@ pub fn recover(dir: &Path, out: Option<&Path>) -> Result<String, String> {
         ));
     }
     Ok(format!(
-        "rebuilt {} of {n} shards {lost:?}{file}",
-        lost.len()
+        "rebuilt {} of {n} shards {lost:?}{file}{}",
+        lost.len(),
+        also(&strays)
     ))
+}
+
+/// Unusable shard files that the set does not need.
+fn also(strays: &[(String, String)]) -> String {
+    strays
+        .iter()
+        .map(|(name, why)| format!("\n  not needed, can be deleted: {name} ({why})"))
+        .collect()
 }
 
 /// Check every shard, and that parity agrees with data. `Ok(false)` when
@@ -524,8 +582,8 @@ pub fn recover(dir: &Path, out: Option<&Path>) -> Result<String, String> {
 pub fn verify(dir: &Path) -> Result<(bool, String), String> {
     let f = scan(dir)?;
     let (k, n) = (usize::from(f.set.k), f.set.n());
-    if !f.notes.is_empty() {
-        let good = f.good.iter().flatten().count();
+    let good = n - f.lost().len();
+    if good < n {
         let fate = if good >= k {
             "recoverable"
         } else {
@@ -533,10 +591,7 @@ pub fn verify(dir: &Path) -> Result<(bool, String), String> {
         };
         return Ok((
             false,
-            format!(
-                "{good} of {n} shards good, {fate}\n  {}",
-                f.notes.join("\n  ")
-            ),
+            format!("{good} of {n} shards good, {fate}{}", f.report()),
         ));
     }
     let c = f.set.coder()?;
@@ -556,7 +611,7 @@ pub fn verify(dir: &Path) -> Result<(bool, String), String> {
         if !c.verify(data, parity).map_err(|e| e.to_string())? {
             return Ok((
                 false,
-                "every checksum is right, but parity disagrees with data".into(),
+                "every digest is right, but parity disagrees with data".into(),
             ));
         }
     }
@@ -567,5 +622,8 @@ pub fn verify(dir: &Path) -> Result<(bool, String), String> {
             "the shards agree with each other but not with the original file".into(),
         ));
     }
-    Ok((true, format!("all {n} shards good, parity consistent")))
+    Ok((
+        true,
+        format!("all {n} shards good, parity consistent{}", also(&f.strays)),
+    ))
 }
