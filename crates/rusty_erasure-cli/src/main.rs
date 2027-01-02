@@ -5,6 +5,8 @@
 #[global_allocator]
 static ALLOC: rusty_erasure_alloc::HouseAllocator = rusty_erasure_alloc::house_allocator();
 
+mod files;
+
 use std::hint::black_box;
 use std::process::ExitCode;
 use std::time::Instant;
@@ -25,9 +27,14 @@ VERBS:
     census      run a fixed workload through the shipping path and print the
                 kernel-reach census; exits 1 if a SIMD set was selected but
                 did not carry 100% of the bytes
-    encode      encode k source shards into p parity shards       (lands M7, streaming API)
-    recover     rebuild missing shards from survivors             (lands M7, streaming API)
-    verify      check parity consistency                          (lands M7, streaming API)
+    encode      split a file into k data + p parity shard files
+                  --in FILE --out DIR [--k N --p N] [--matrix cauchy|rs]
+                  (default 4 2 cauchy; never overwrites)
+    recover     rebuild missing and damaged shards in place, from any k good ones
+                  --shards DIR [--out FILE]   (also write the original file)
+    verify      check every shard, and that parity agrees with data; exits 1
+                when something is wrong
+                  --shards DIR
     help        print this message
 
 Mission plan: docs/plans/erasure_mission.md. No claim without a ledger entry.";
@@ -405,6 +412,34 @@ fn census_verb() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// `encode`, `recover`, `verify`: `Ok((healthy, report))`, or a usage or I/O error.
+fn file_verb(verb: &str, args: &[String]) -> Result<(bool, String), String> {
+    let flags = parse_flags(args)?;
+    let known: &[&str] = match verb {
+        "encode" => &["in", "out", "k", "p", "matrix"],
+        "recover" => &["shards", "out"],
+        _ => &["shards"],
+    };
+    if let Some(bad) = flags.keys().find(|f| !known.contains(&f.as_str())) {
+        return Err(format!("unknown option --{bad}"));
+    }
+    let path = |name: &str| flags.get(name).map(std::path::Path::new);
+    let need = |name: &str| path(name).ok_or_else(|| format!("--{name} is required"));
+    match verb {
+        "encode" => {
+            let vandermonde = match flags.get("matrix").map(String::as_str) {
+                None | Some("cauchy") => false,
+                Some("rs") => true,
+                Some(m) => return Err(format!("--matrix: '{m}' (want cauchy|rs)")),
+            };
+            let (k, p) = (get_usize(&flags, "k", 4)?, get_usize(&flags, "p", 2)?);
+            files::encode(k, p, vandermonde, need("in")?, need("out")?).map(|t| (true, t))
+        }
+        "recover" => files::recover(need("shards")?, path("out")).map(|t| (true, t)),
+        _ => files::verify(need("shards")?),
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(verb) = args.first() else {
@@ -424,13 +459,16 @@ fn main() -> ExitCode {
             }
         },
         "census" => census_verb(),
-        "encode" | "recover" | "verify" => {
-            eprintln!(
-                "rerasure {verb}: not built yet — lands at M7 with the streaming API \
-                 (docs/plans/erasure_mission.md §8)"
-            );
-            ExitCode::from(3)
-        }
+        "encode" | "recover" | "verify" => match file_verb(verb, &args[1..]) {
+            Ok((ok, text)) => {
+                println!("{text}");
+                ExitCode::from(u8::from(!ok))
+            }
+            Err(e) => {
+                eprintln!("rerasure {verb}: {e}");
+                ExitCode::from(2)
+            }
+        },
         other => {
             eprintln!("rerasure: unknown verb '{other}'\n\n{USAGE}");
             ExitCode::from(2)

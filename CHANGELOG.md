@@ -30,6 +30,14 @@ Fewer instructions everywhere, and no shard length, parity count or checker
 left on a scalar path. **Encoded output is unchanged and remains byte-identical
 to Intel ISA-L** (902/902 full-grid cases replayed).
 
+### Added
+
+- **`rerasure encode`, `recover` and `verify` work on files.** They printed "not
+  built yet". Files are streamed, shards carry checksums, damaged shards are
+  found and rebuilt, and nothing existing is overwritten except a shard being
+  repaired. The checksums catch accidents, not tampering.
+- `tables::update_table_bytes`.
+
 ### Fixed (every release so far)
 
 - **`recover_with` could return `Ok` with wrong bytes.** A `DecodePlan` built by
