@@ -39,8 +39,10 @@ processing hostile data (a corrupted shard store, a malicious peer's stripe).
 - *Denial of service*: hostile dimensions or lengths must never panic or
   overflow. Every public entry point validates and returns typed errors
   (`CodeError`, `MatrixError`, `RecoverError`); the no-panic dimension sweep,
-  three fuzz targets (ASan), and Miri gate this. Release builds carry
-  `overflow-checks = true`.
+  three fuzz targets (ASan), and Miri gate this. Sizes computed from a
+  caller's numbers use checked arithmetic. `overflow-checks = true` is a second
+  net in this workspace's own builds only; a crate that depends on this one does
+  not inherit it, so nothing may rely on it (0.4.5 did, see CHANGELOG 0.4.6).
 - *Elevation of privilege*: the only `unsafe` code is the SIMD kernels in
   `rusty_erasure-accel`, every block SAFETY-commented, every kernel gated
   byte-identical against the `forbid(unsafe_code)` scalar core on every

@@ -1577,7 +1577,9 @@ pub(crate) mod imp {
         outs: &mut [&mut [u8]],
     ) {
         check_update(gftbls, k, vec_i, src, outs, tables::GFNI_TABLE_BYTES);
-        let stride = k * tables::GFNI_TABLE_BYTES;
+        // May wrap only with a single row, where it is multiplied by zero:
+        // for more, check_update bounded `k`.
+        let stride = k.wrapping_mul(tables::GFNI_TABLE_BYTES);
         for (g, group) in outs.chunks_mut(8).enumerate() {
             // SAFETY: handed out only after gfni detection; check_update bounded
             // the last row's table and every slice length.
@@ -1706,7 +1708,9 @@ pub(crate) mod imp {
         outs: &mut [&mut [u8]],
     ) {
         check_update(gftbls, k, vec_i, src, outs, TABLE_BYTES);
-        let stride = k * TABLE_BYTES;
+        // May wrap only with a single row, where it is multiplied by zero:
+        // for more, check_update bounded `k`.
+        let stride = k.wrapping_mul(TABLE_BYTES);
         for (g, group) in outs.chunks_mut(4).enumerate() {
             // SAFETY: handed out only after avx2 detection; check_update bounded
             // the last row's table and every slice length.
@@ -1824,7 +1828,9 @@ pub(crate) mod imp {
         outs: &mut [&mut [u8]],
     ) {
         check_update(gftbls, k, vec_i, src, outs, TABLE_BYTES);
-        let stride = k * TABLE_BYTES;
+        // May wrap only with a single row, where it is multiplied by zero:
+        // for more, check_update bounded `k`.
+        let stride = k.wrapping_mul(TABLE_BYTES);
         for (g, group) in outs.chunks_mut(4).enumerate() {
             // SAFETY: handed out only after ssse3 detection; check_update bounded
             // the last row's table and every slice length.

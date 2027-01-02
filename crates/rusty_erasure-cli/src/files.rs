@@ -19,28 +19,58 @@ const VERSION: u8 = 1;
 const HEADER: usize = 64;
 const BLOCK: usize = 1 << 18;
 const EXT: &str = "shard";
+const NEWER: &str = "made by a newer version of this tool";
 
-/// FNV-1a over 64-bit words, tail bytes last.
+/// FNV-1a over little-endian 64-bit words, left-over bytes one at a time. The
+/// result does not depend on how the input was split between calls. Each step
+/// is a bijection, so a change confined to one word is always seen.
 #[derive(Clone, Copy)]
-struct Sum(u64);
+struct Sum {
+    state: u64,
+    held: [u8; 8],
+    n: usize,
+}
 
 impl Sum {
     const fn new() -> Self {
-        Self(0xcbf2_9ce4_8422_2325)
+        Self {
+            state: 0xcbf2_9ce4_8422_2325,
+            held: [0; 8],
+            n: 0,
+        }
     }
-    /// Callers feed whole blocks of `BLOCK` (a multiple of 8) until the last.
-    fn add(&mut self, bytes: &[u8]) {
+    fn of(bytes: &[u8]) -> u64 {
+        let mut s = Self::new();
+        s.add(bytes);
+        s.finish()
+    }
+    fn add(&mut self, mut bytes: &[u8]) {
+        if self.n > 0 {
+            let take = bytes.len().min(8 - self.n);
+            self.held[self.n..self.n + take].copy_from_slice(&bytes[..take]);
+            self.n += take;
+            bytes = &bytes[take..];
+            if self.n < 8 {
+                return;
+            }
+            self.mix(u64::from_le_bytes(self.held));
+        }
         let (words, tail) = bytes.as_chunks::<8>();
         for w in words {
             self.mix(u64::from_le_bytes(*w));
         }
-        for &b in tail {
-            self.mix(u64::from(b));
+        self.held[..tail.len()].copy_from_slice(tail);
+        self.n = tail.len();
+    }
+    fn finish(mut self) -> u64 {
+        for i in 0..self.n {
+            self.mix(u64::from(self.held[i]));
         }
+        self.state
     }
     fn mix(&mut self, v: u64) {
-        self.0 = (self.0 ^ v).wrapping_mul(0x0000_0100_0000_01b3);
-        self.0 ^= self.0 >> 32;
+        self.state = (self.state ^ v).wrapping_mul(0x0000_0100_0000_01b3);
+        self.state ^= self.state >> 32;
     }
 }
 
@@ -83,23 +113,20 @@ impl Set {
         h[16..24].copy_from_slice(&self.file_len.to_le_bytes());
         h[24..32].copy_from_slice(&self.file_sum.to_le_bytes());
         h[32..40].copy_from_slice(&sum.to_le_bytes());
-        let mut own = Sum::new();
-        own.add(&h[..56]);
-        h[56..].copy_from_slice(&own.0.to_le_bytes());
+        let own = Sum::of(&h[..56]);
+        h[56..].copy_from_slice(&own.to_le_bytes());
         h
     }
     fn parse(h: &[u8; HEADER]) -> Result<(Self, usize, u64), String> {
         let word = |at: usize| u64::from_le_bytes(h[at..at + 8].try_into().expect("8 bytes"));
-        let mut own = Sum::new();
-        own.add(&h[..56]);
         if &h[..8] != MAGIC {
             return Err("not a shard file".into());
         }
-        if own.0 != word(56) {
+        if Sum::of(&h[..56]) != word(56) {
             return Err("damaged header".into());
         }
         if h[8] != VERSION {
-            return Err(format!("shard format {} is newer than this tool", h[8]));
+            return Err(format!("{NEWER} (format {})", h[8]));
         }
         let set = Self {
             vandermonde: h[9] == 1,
@@ -145,7 +172,26 @@ fn sum_file(path: &Path) -> Result<(u64, u64), String> {
         at(path, f.read_exact(&mut buf[..n]))?;
         sum.add(&buf[..n]);
     }
-    Ok((len, sum.0))
+    Ok((len, sum.finish()))
+}
+
+/// Checksum of the original file as the data shards hold it. Every shard can be
+/// intact and the parity consistent while the set restores something else: that
+/// is what a file modified during `encode` leaves behind.
+fn data_sum<P: AsRef<Path>>(set: &Set, data: &[P]) -> Result<u64, String> {
+    let (mut sum, mut buf) = (Sum::new(), vec![0u8; BLOCK]);
+    let mut left = set.file_len;
+    for path in data {
+        let path = path.as_ref();
+        let mut f = at(path, File::open(path))?;
+        at(path, f.seek(SeekFrom::Start(HEADER as u64)))?;
+        for n in blocks(set.shard_len().min(left)) {
+            at(path, f.read_exact(&mut buf[..n]))?;
+            sum.add(&buf[..n]);
+            left -= n as u64;
+        }
+    }
+    Ok(sum.finish())
 }
 
 fn shard_name(stem: &str, index: usize) -> String {
@@ -163,6 +209,10 @@ pub fn encode(
     let (Ok(k8), Ok(p8)) = (u8::try_from(k), u8::try_from(p)) else {
         return Err(format!("--k {k} --p {p}: at most 255 shards in all"));
     };
+    // A pipe or device has no length to split, and reports 0: it would "work".
+    if !at(input, fs::metadata(input))?.is_file() {
+        return Err(format!("{}: not a regular file", input.display()));
+    }
     let (file_len, file_sum) = sum_file(input)?;
     let set = Set {
         vandermonde,
@@ -213,8 +263,14 @@ pub fn encode(
         }
         for (i, (f, path)) in files.iter_mut().zip(&paths).enumerate() {
             at(path, f.rewind())?;
-            at(path, f.write_all(&set.header(i, sums[i].0)))?;
+            at(path, f.write_all(&set.header(i, sums[i].finish())))?;
             at(path, f.sync_all())?;
+        }
+        if data_sum(&set, &paths[..k])? != file_sum {
+            return Err(format!(
+                "{} changed while it was being read",
+                input.display()
+            ));
         }
         Ok(())
     })();
@@ -257,14 +313,13 @@ fn scan(dir: &Path) -> Result<Found, String> {
             .to_string_lossy()
             .into_owned();
         match check(&path) {
+            // Never treated as damage: recover would write over it.
+            Err(why) if why.starts_with(NEWER) => return Err(format!("{name}: {why}")),
             Err(why) => notes.push(format!("{name}: {why}")),
             Ok((set, index)) => {
                 let f = found.get_or_insert_with(|| Found {
                     set,
-                    stem: name
-                        .strip_suffix(&format!(".{index:03}.{EXT}"))
-                        .unwrap_or("recovered")
-                        .to_string(),
+                    stem: String::new(),
                     good: vec![None; set.n()],
                     notes: Vec::new(),
                 });
@@ -274,12 +329,22 @@ fn scan(dir: &Path) -> Result<Found, String> {
                         dir.display()
                     ));
                 }
-                f.good[index] = Some(path);
+                // Of two copies of a shard, the one named for its index wins.
+                let stem = name.strip_suffix(&format!(".{index:03}.{EXT}"));
+                if let Some(stem) = stem.filter(|_| f.stem.is_empty()) {
+                    f.stem = stem.to_string();
+                }
+                if stem.is_some() || f.good[index].is_none() {
+                    f.good[index] = Some(path);
+                }
             }
         }
     }
     let mut f = found.ok_or_else(|| format!("no usable shards in {}", dir.display()))?;
     f.notes = notes;
+    if f.stem.is_empty() {
+        f.stem = "recovered".to_string();
+    }
     for (i, g) in f.good.iter().enumerate() {
         if g.is_none() {
             f.notes.push(format!("shard {i}: missing or damaged"));
@@ -305,7 +370,7 @@ fn check(path: &Path) -> Result<(Set, usize), String> {
         f.read_exact(&mut buf[..n]).map_err(io)?;
         sum.add(&buf[..n]);
     }
-    if sum.0 != want {
+    if sum.finish() != want {
         return Err("damaged payload".into());
     }
     Ok((set, index))
@@ -323,9 +388,21 @@ pub fn recover(dir: &Path, out: Option<&Path>) -> Result<String, String> {
             f.notes.join("\n  ")
         ));
     }
+    let lost: Vec<usize> = (0..n).filter(|&i| f.good[i].is_none()).collect();
+    // The header says which shard a file is; the name says where a rebuilt one
+    // goes. When a good shard was renamed those can collide.
+    for &i in &lost {
+        let to = dir.join(shard_name(&f.stem, i));
+        if let Some(held) = f.good.iter().position(|g| g.as_deref() == Some(&to)) {
+            return Err(format!(
+                "{} holds shard {held}, not {i}; rename it to {} first",
+                to.display(),
+                shard_name(&f.stem, held)
+            ));
+        }
+    }
     let c = f.set.coder()?;
     let present: Vec<bool> = f.good.iter().map(Option::is_some).collect();
-    let lost: Vec<usize> = (0..n).filter(|&i| !present[i]).collect();
     let plan = c.decode_plan(&present, &lost).map_err(|e| e.to_string())?;
     let temp: Vec<PathBuf> = lost
         .iter()
@@ -346,6 +423,8 @@ pub fn recover(dir: &Path, out: Option<&Path>) -> Result<String, String> {
         }
         let mut fresh = Vec::with_capacity(lost.len());
         for path in &temp {
+            // Left by a recover that was interrupted; never anyone's data.
+            let _ = fs::remove_file(path);
             let mut file = create_new(path)?;
             made.push(path.clone());
             at(path, file.write_all(&[0; HEADER]))?;
@@ -399,7 +478,7 @@ pub fn recover(dir: &Path, out: Option<&Path>) -> Result<String, String> {
         }
         for (((&i, file), s), path) in lost.iter().zip(&mut fresh).zip(&sums).zip(&temp) {
             at(path, file.rewind())?;
-            at(path, file.write_all(&f.set.header(i, s.0)))?;
+            at(path, file.write_all(&f.set.header(i, s.finish())))?;
             at(path, file.sync_all())?;
         }
         if let Some((file, path)) = whole {
@@ -418,11 +497,22 @@ pub fn recover(dir: &Path, out: Option<&Path>) -> Result<String, String> {
         return Err(e);
     }
     // Good bytes are on disk before a damaged shard is replaced.
+    let mut failed = Vec::new();
     for (&i, path) in lost.iter().zip(&temp) {
         let to = dir.join(shard_name(&f.stem, i));
-        at(&to, fs::rename(path, &to))?;
+        if let Err(e) = fs::rename(path, &to) {
+            failed.push(format!("{}: {e}", to.display()));
+            let _ = fs::remove_file(path);
+        }
     }
     let file = out.map_or(String::new(), |o| format!("; wrote {}", o.display()));
+    if !failed.is_empty() {
+        return Err(format!(
+            "could not replace {} shard(s){file}\n  {}",
+            failed.len(),
+            failed.join("\n  ")
+        ));
+    }
     Ok(format!(
         "rebuilt {} of {n} shards {lost:?}{file}",
         lost.len()
@@ -469,6 +559,13 @@ pub fn verify(dir: &Path) -> Result<(bool, String), String> {
                 "every checksum is right, but parity disagrees with data".into(),
             ));
         }
+    }
+    let data: Vec<&PathBuf> = f.good[..k].iter().flatten().collect();
+    if data_sum(&f.set, &data)? != f.set.file_sum {
+        return Ok((
+            false,
+            "the shards agree with each other but not with the original file".into(),
+        ));
     }
     Ok((true, format!("all {n} shards good, parity consistent")))
 }

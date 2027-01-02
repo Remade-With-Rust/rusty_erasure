@@ -415,3 +415,26 @@ fn absurd_counts_are_errors_not_wraps() {
         }
     }
 }
+
+/// With one output row `k` never reaches an address, so any `k` is valid, in
+/// every build profile.
+#[test]
+fn one_row_update_accepts_any_k() {
+    use rusty_erasure::isal::*;
+    let mut g = [0u8; 32];
+    ec_init_tables(1, 1, &[9], &mut g).expect("tables");
+    let mut o = [0u8; 64];
+    let got = ec_encode_data_update(64, usize::MAX, 1, 0, &g, &[1; 64], &mut [&mut o]);
+    assert_eq!((got, o), (Ok(()), [9u8; 64]));
+}
+
+/// `rows * k * 32` is exactly 2^32 here: zero on a 32-bit target.
+#[test]
+#[cfg(target_pointer_width = "32")]
+fn table_length_does_not_wrap_on_32_bit() {
+    let (k, rows) = (2048usize, 65536usize);
+    let data = vec![&[1u8][..]; k];
+    let mut out = vec![0u8; rows];
+    let mut refs: Vec<&mut [u8]> = out.chunks_mut(1).collect();
+    assert!(rusty_erasure::isal::ec_encode_data(1, k, rows, &[], &data, &mut refs).is_err());
+}

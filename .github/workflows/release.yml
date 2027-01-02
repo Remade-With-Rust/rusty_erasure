@@ -125,7 +125,11 @@ jobs:
           mkdir -p dist
           ext=""; [ "${{ runner.os }}" = "Windows" ] && ext=".exe"
           cp "target/${{ matrix.target }}/release/rerasure$ext" "dist/rerasure-${{ matrix.target }}$ext"
-          find crates -name '*.cdx.json' -exec cp {} dist/ \;
+          # Named per target: every job uploads to the same release, and the
+          # dependency list differs by platform.
+          find crates -name '*.cdx.json' | while read -r f; do
+            cp "$f" "dist/$(basename "$f" .cdx.json)-${{ matrix.target }}.cdx.json"
+          done
           cd dist && (sha256sum * > SHA256SUMS-${{ matrix.target }}.txt || shasum -a 256 * > SHA256SUMS-${{ matrix.target }}.txt)
 
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4

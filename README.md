@@ -242,7 +242,7 @@ assert_eq!(rebuilt[0], data[0]);
 cargo install rusty_erasure-cli
 rerasure encode --in backup.tar --out shards --k 4 --p 2   # 6 files, any 4 restore it
 rerasure verify --shards shards                            # exit 1 if one is missing or damaged
-rerasure recover --shards shards --out backup.tar          # rebuilds lost shards and the file
+rerasure recover --shards shards --out restored.tar        # rebuilds lost shards and the file
 ```
 
 ## Architecture

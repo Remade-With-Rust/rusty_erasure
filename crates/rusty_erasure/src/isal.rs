@@ -122,7 +122,8 @@ pub fn ec_init_tables(k: usize, rows: usize, a: &[u8], gftbls: &mut [u8]) -> Res
             got: a.len(),
         });
     }
-    let need = coeffs * TABLE_BYTES;
+    // Checked: this wraps on 32-bit targets long before `a` is too large.
+    let need = coeffs.saturating_mul(TABLE_BYTES);
     if gftbls.len() < need {
         return Err(CodeError::ShardLength {
             index: 0,
@@ -196,7 +197,7 @@ pub fn ec_encode_data(
             });
         }
     }
-    let need = rows * k * TABLE_BYTES;
+    let need = rows.saturating_mul(k).saturating_mul(TABLE_BYTES);
     if gftbls.len() < need {
         return Err(CodeError::ShardLength {
             index: 0,
@@ -305,7 +306,7 @@ pub fn gf_vect_dot_prod(
             got: dest.len(),
         });
     }
-    if gftbls.len() < vlen * TABLE_BYTES {
+    if gftbls.len() < vlen.saturating_mul(TABLE_BYTES) {
         return Err(CodeError::ShardCount {
             expected: vlen,
             got: gftbls.len() / TABLE_BYTES,

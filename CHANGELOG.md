@@ -6,7 +6,7 @@ changes are called out explicitly, per the hardening standard (H-38).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.4.6] — 2027-01-01
 
 ### Security
 
@@ -24,12 +24,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - The test suite also runs without `overflow-checks` in CI, and a Kani proof
   covers the size computation over the whole `usize` domain.
 
-## [0.4.5] — 2026-12-17
-
-Fewer instructions everywhere, and no shard length, parity count or checker
-left on a scalar path. **Encoded output is unchanged and remains byte-identical
-to Intel ISA-L** (902/902 full-grid cases replayed).
-
 ### Added
 
 - **`rerasure encode`, `recover` and `verify` work on files.** They printed "not
@@ -38,7 +32,7 @@ to Intel ISA-L** (902/902 full-grid cases replayed).
   repaired. The checksums catch accidents, not tampering.
 - `tables::update_table_bytes`.
 
-### Fixed (every release so far)
+### Fixed (also in 0.4.4 and, as far as we know, earlier)
 
 - **`recover_with` could return `Ok` with wrong bytes.** A `DecodePlan` built by
   one `Coder` and used with another on a different kernel set (say `Coder::new`,
@@ -48,6 +42,14 @@ to Intel ISA-L** (902/902 full-grid cases replayed).
   panicked on every SIMD kernel set. It is now a no-op, as it was on scalar.
 - `recover_with` names the right shard when an output buffer has the wrong
   length, and refuses a plan made for another `k`.
+- On 32-bit targets `isal::ec_init_tables` could return `Ok` without writing the
+  tables, and `isal::ec_encode_data` could panic, when the table size overflowed.
+
+## [0.4.5] — 2026-12-17
+
+Fewer instructions everywhere, and no shard length, parity count or checker
+left on a scalar path. **Encoded output is unchanged and remains byte-identical
+to Intel ISA-L** (902/902 full-grid cases replayed).
 
 ### Performance
 
