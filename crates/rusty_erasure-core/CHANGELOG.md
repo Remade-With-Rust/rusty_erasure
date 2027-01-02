@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.7](https://github.com/Remade-With-Rust/rusty_erasure/compare/rusty_erasure-core-v0.4.6...rusty_erasure-core-v0.4.7) - 2027-01-02
+
+### Other
+
+- H-12 closed on 0.4.6, every v1.0.0 gate is met
+
 ## [0.4.6](https://github.com/Remade-With-Rust/rusty_erasure/compare/rusty_erasure-core-v0.4.5...rusty_erasure-core-v0.4.6) - 2027-01-02
 
 ### Other
