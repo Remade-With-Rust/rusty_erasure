@@ -427,7 +427,9 @@ fn file_verb(verb: &str, args: &[OsString]) -> Result<(bool, String), String> {
         let value = pair
             .get(1)
             .ok_or_else(|| format!("--{name} needs a value"))?;
-        flags.insert(name, value);
+        if flags.insert(name, value).is_some() {
+            return Err(format!("--{name} is given twice"));
+        }
     }
     let known: &[&str] = match verb {
         "encode" => &["in", "out", "k", "p", "matrix"],

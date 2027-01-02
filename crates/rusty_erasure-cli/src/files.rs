@@ -21,10 +21,15 @@
 //! Everything else is zero; a reader refuses a valid header where it is not.
 //! `shard_len` is the file length divided by `k`, rounded up.
 //!
+//! Parity shard `i` (from 0) is the sum over data shards `j` of `c(i, j) * data[j]`,
+//! byte by byte, in GF(2^8) with polynomial 0x11d. Cauchy: `c = 1 / ((k + i) ^ j)`.
+//! Vandermonde: `c = 2^(i * j)`.
+//!
 //! The digests catch accidents: flipped bits, truncated copies, shards of two
 //! files mixed up. They are not signed, so they do not stop someone who can
 //! rewrite a whole shard.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -39,7 +44,7 @@ const HEADER: usize = 128;
 const SEALED: usize = 120;
 const BLOCK: usize = 1 << 18;
 const EXT: &str = "shard";
-const NEWER: &str = "made by a newer version of this tool";
+const NEWER: &str = "made by a newer version of this tool; move it away to go on without it";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Set {
@@ -95,7 +100,7 @@ impl Set {
             // reads 1, that byte is simply damaged.
             let mut as_ours = *h;
             as_ours[8] = VERSION;
-            return Err(if sealed(&as_ours) {
+            return Err(if h[8] == 0 || sealed(&as_ours) {
                 "damaged header".into()
             } else {
                 format!("{NEWER} (format {})", h[8])
@@ -171,6 +176,18 @@ fn blocks(len: u64) -> impl Iterator<Item = usize> {
         .map(move |i| (len - i * BLOCK as u64).min(BLOCK as u64) as usize)
 }
 
+/// A file can hold more than its reported length: `/proc` reports 0, and a log
+/// grows while it is read. Taking the length at its word drops the rest.
+fn ends(path: &Path, f: &mut File) -> Result<(), String> {
+    match at(path, f.read(&mut [0; 1]))? {
+        0 => Ok(()),
+        _ => Err(format!(
+            "{} holds more than its reported size, or is still growing",
+            path.display()
+        )),
+    }
+}
+
 fn sum_file(path: &Path) -> Result<(u64, Digest), String> {
     let mut f = at(path, File::open(path))?;
     let len = at(path, f.metadata())?.len();
@@ -179,6 +196,7 @@ fn sum_file(path: &Path) -> Result<(u64, Digest), String> {
         at(path, f.read_exact(&mut buf[..n]))?;
         sum.add(&buf[..n]);
     }
+    ends(path, &mut f)?;
     Ok((len, sum.finish()))
 }
 
@@ -273,6 +291,8 @@ pub fn encode(
             at(path, f.write_all(&set.header(i, sums[i].clone().finish())))?;
             at(path, f.sync_all())?;
         }
+        at(input, src.seek(SeekFrom::Start(file_len)))?;
+        ends(input, &mut src)?;
         if data_sum(&set, &paths[..k])? != file_sum {
             return Err(format!(
                 "{} changed while it was being read",
@@ -326,10 +346,18 @@ fn scan(dir: &Path) -> Result<Found, String> {
     let mut names: Vec<PathBuf> = at(dir, fs::read_dir(dir))?
         .map(|e| at(dir, e).map(|e| e.path()))
         .collect::<Result<_, _>>()?;
-    names.retain(|p| p.extension().is_some_and(|e| e == EXT));
+    names.retain(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case(EXT)));
     names.sort();
+    let mixed = |name: &str| {
+        format!(
+            "{} holds shards of more than one file ({name} is from another)",
+            dir.display()
+        )
+    };
     let mut found: Option<Found> = None;
-    let mut strays = Vec::new();
+    let mut bad = Vec::new();
+    // How many good shards carry each name: a stray copy must not rename the set.
+    let mut stems: BTreeMap<String, usize> = BTreeMap::new();
     for path in names {
         let name = path
             .file_name()
@@ -338,51 +366,61 @@ fn scan(dir: &Path) -> Result<Found, String> {
             .into_owned();
         match check(&path) {
             // Never treated as damage: recover would write over it.
-            Err(why) if why.starts_with(NEWER) => return Err(format!("{name}: {why}")),
-            Err(why) => strays.push((name, why)),
+            Err((_, why)) if why.starts_with(NEWER) => return Err(format!("{name}: {why}")),
+            Err((set, why)) => bad.push((name, why, set)),
             Ok((set, index)) => {
                 let f = found.get_or_insert_with(|| Found {
                     set,
-                    stem: String::new(),
+                    stem: "recovered".to_string(),
                     good: vec![None; set.n()],
                     strays: Vec::new(),
                 });
                 if f.set != set {
-                    return Err(format!(
-                        "{} holds shards of more than one file ({name} is from another)",
-                        dir.display()
-                    ));
+                    return Err(mixed(&name));
                 }
                 // Of two copies of a shard, the one named for its index wins.
-                let stem = name.strip_suffix(&format!(".{index:03}.{EXT}"));
-                if let Some(stem) = stem.filter(|_| f.stem.is_empty()) {
-                    f.stem = stem.to_string();
+                let suffix = format!(".{index:03}.{EXT}");
+                let cut = name.len().saturating_sub(suffix.len());
+                let named = name
+                    .get(cut..)
+                    .is_some_and(|s| s.eq_ignore_ascii_case(&suffix));
+                if named {
+                    *stems.entry(name[..cut].to_string()).or_default() += 1;
                 }
-                if stem.is_some() || f.good[index].is_none() {
+                if named || f.good[index].is_none() {
                     f.good[index] = Some(path);
                 }
             }
         }
     }
     let mut f = found.ok_or_else(|| format!("no usable shards in {}", dir.display()))?;
-    f.strays = strays;
-    if f.stem.is_empty() {
-        f.stem = "recovered".to_string();
+    if let Some((stem, _)) = stems.into_iter().max_by_key(|&(_, n)| n) {
+        f.stem = stem;
+    }
+    for (name, why, set) in bad {
+        // Damaged, but its header still says whose it is.
+        if set.is_some_and(|s| s != f.set) {
+            return Err(mixed(&name));
+        }
+        f.strays.push((name, why));
     }
     Ok(f)
 }
 
-/// Header, size and payload digest of one shard file.
-fn check(path: &Path) -> Result<(Set, usize), String> {
-    let io = |e: std::io::Error| e.to_string();
+/// Header, size and payload digest of one shard file. An error comes with the
+/// set the file belongs to when its header is intact.
+fn check(path: &Path) -> Result<(Set, usize), (Option<Set>, String)> {
+    let io = |e: std::io::Error| (None, e.to_string());
     let mut f = File::open(path).map_err(io)?;
     let mut h = [0u8; HEADER];
-    f.read_exact(&mut h).map_err(|_| "too short for a header")?;
-    let (set, index, want) = Set::parse(&h)?;
+    f.read_exact(&mut h)
+        .map_err(|_| (None, "too short for a header".to_string()))?;
+    let (set, index, want) = Set::parse(&h).map_err(|why| (None, why))?;
     // Checked before anything is sized from the header.
     let len = f.metadata().map_err(io)?.len() - HEADER as u64;
     if len != set.shard_len() {
-        return Err(format!("payload is {len} bytes, not {}", set.shard_len()));
+        let why = format!("payload is {len} bytes, not {}", set.shard_len());
+        return Err((Some(set), why));
     }
     let (mut sum, mut buf) = (Sha256::new(), vec![0u8; BLOCK]);
     for n in blocks(len) {
@@ -390,7 +428,7 @@ fn check(path: &Path) -> Result<(Set, usize), String> {
         sum.add(&buf[..n]);
     }
     if sum.finish() != want {
-        return Err("damaged payload".into());
+        return Err((Some(set), "damaged payload".into()));
     }
     Ok((set, index))
 }
@@ -519,22 +557,28 @@ pub fn recover(dir: &Path, out: Option<&Path>) -> Result<String, String> {
         }
         if let Some((file, path)) = &whole {
             at(path, file.sync_all())?;
-            if sum_file(path)? != (f.set.file_len, f.set.file_sum) {
-                return Err("the rebuilt file does not match its digest".to_string());
-            }
         }
-        if let (Some((file, path)), Some(out)) = (whole, out) {
-            drop(file);
-            // Only now does the file get its name, so a file of that name is whole.
-            if at(out, out.try_exists())? {
-                return Err(format!("{} appeared meanwhile", out.display()));
-            }
-            at(out, fs::rename(path, out))?;
+        // What was rebuilt must restore the original, whether or not that was
+        // asked for. Nothing has its final name yet.
+        let data: Vec<&PathBuf> = (0..k)
+            .map(|j| match lost.binary_search(&j) {
+                Ok(at) => &temp[at],
+                Err(_) => f.good[j].as_ref().expect("not lost"),
+            })
+            .collect();
+        let right = (f.set.file_len, f.set.file_sum);
+        if data_sum(&f.set, &data)? != right.1
+            || whole
+                .as_ref()
+                .map_or(Ok(right), |(_, path)| sum_file(path))?
+                != right
+        {
+            return Err("the shards do not restore the original file".to_string());
         }
-        Ok(temp)
+        Ok((temp, whole.map(|(_, path)| path)))
     })();
-    let temp = match done {
-        Ok(temp) => temp,
+    let (temp, whole) = match done {
+        Ok(ready) => ready,
         Err(e) => {
             for path in made {
                 let _ = fs::remove_file(path);
@@ -546,12 +590,26 @@ pub fn recover(dir: &Path, out: Option<&Path>) -> Result<String, String> {
     let mut failed = Vec::new();
     let mut strays = f.strays;
     for (&i, path) in lost.iter().zip(&temp) {
-        let to = dir.join(shard_name(&f.stem, i));
+        let name = shard_name(&f.stem, i);
+        let to = dir.join(&name);
         if let Err(e) = fs::rename(path, &to) {
             failed.push(format!("{}: {e}", to.display()));
             let _ = fs::remove_file(path);
         } else {
-            strays.retain(|(name, _)| *name != shard_name(&f.stem, i));
+            strays.retain(|(n, _)| !n.eq_ignore_ascii_case(&name));
+        }
+    }
+    // Last, so that a file of this name is whole and no shard can replace it.
+    if let (Some(path), Some(out)) = (whole, out) {
+        let free = at(out, out.try_exists()).map(|there| !there);
+        let named = match free {
+            Ok(true) => at(out, fs::rename(&path, out)),
+            Ok(false) => Err(format!("{} appeared meanwhile", out.display())),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = named {
+            let _ = fs::remove_file(path);
+            return Err(format!("the shards are repaired, but not the output: {e}"));
         }
     }
     let file = out.map_or(String::new(), |o| format!("; wrote {}", o.display()));
@@ -569,11 +627,11 @@ pub fn recover(dir: &Path, out: Option<&Path>) -> Result<String, String> {
     ))
 }
 
-/// Unusable shard files that the set does not need.
+/// Unusable files beside the set. Only named: one may be the user's own.
 fn also(strays: &[(String, String)]) -> String {
     strays
         .iter()
-        .map(|(name, why)| format!("\n  not needed, can be deleted: {name} ({why})"))
+        .map(|(name, why)| format!("\n  ignored: {name} ({why})"))
         .collect()
 }
 

@@ -217,6 +217,18 @@ fn format_1_is_pinned() {
         )
     );
     assert_eq!(&b[128..], b"abc");
+    // Real parity: k = 2, p = 2, Cauchy, from arithmetic done outside this crate.
+    let (i, o) = (s(&d.join("abc")).to_string(), s(&d.join("c")).to_string());
+    assert_eq!(
+        run(&["encode", "--in", &i, "--out", &o, "--k", "2", "--p", "2"]).0,
+        0
+    );
+    let payload =
+        |n: usize| fs::read(d.join(format!("c/abc.{n:03}.shard"))).expect("shard")[128..].to_vec();
+    let want = [*b"ab", *b"c\0", [0x9f, 0x31], [0x6b, 0xd5]];
+    for (n, w) in want.iter().enumerate() {
+        assert_eq!(payload(n), w, "shard {n}");
+    }
 }
 
 /// Encodes 5000 bytes as 4 + 2 and returns (file, shard directory).
@@ -284,6 +296,12 @@ fn verify_compares_with_the_original_file() {
     }
     let (rc, out) = run(&["verify", "--shards", s(&shards)]);
     assert!(rc == 1 && out.contains("not with the original"), "{out}");
+    // recover must not extend such a set either.
+    let lost = shards.join("a.001.shard");
+    fs::remove_file(&lost).expect("rm");
+    let (rc, out) = run(&["recover", "--shards", s(&shards)]);
+    assert!(rc == 2 && out.contains("do not restore"), "{out}");
+    assert!(!lost.exists());
 }
 
 #[test]
@@ -365,7 +383,7 @@ fn a_full_set_is_healthy_beside_a_bad_file() {
     for verb in ["verify", "recover", "verify"] {
         let (rc, out) = run(&[verb, "--shards", s(&shards)]);
         assert!(
-            rc == 0 && out.contains("can be deleted: old.shard"),
+            rc == 0 && out.contains("ignored: old.shard"),
             "{verb}: {out}"
         );
     }
@@ -410,6 +428,77 @@ fn only_regular_files_are_encoded() {
         run(&["encode", "--in", s(&d), "--out", s(&d.join("s"))]).0,
         2
     );
+}
+
+/// A shard of another file is never written over, however it is damaged or
+/// spelled.
+#[test]
+fn shards_of_other_files_are_kept() {
+    for (case, name) in [("cut", "a.002.shard"), ("upper", "a.002.SHARD")] {
+        let (_, shards) = sample(&format!("foreign_{case}"));
+        let d = dir(&format!("foreign_{case}_other"));
+        fs::write(d.join("z"), bytes(4999)).expect("write");
+        assert_eq!(
+            run(&["encode", "--in", s(&d.join("z")), "--out", s(&d)]).0,
+            0
+        );
+        let mut other = fs::read(d.join("z.002.shard")).expect("shard");
+        if case == "cut" {
+            other.pop();
+        }
+        fs::remove_file(shards.join("a.002.shard")).expect("rm");
+        fs::write(shards.join(name), &other).expect("write");
+        let (rc, out) = run(&["recover", "--shards", s(&shards)]);
+        assert!(
+            rc == 2 && out.contains("more than one file"),
+            "{case}: {out}"
+        );
+        assert_eq!(fs::read(shards.join(name)).expect("shard"), other);
+    }
+}
+
+#[test]
+fn names_follow_the_set_not_a_copy() {
+    let (_, shards) = sample("follow");
+    fs::copy(
+        shards.join("a.000.shard"),
+        shards.join("Copy of a.000.shard"),
+    )
+    .expect("cp");
+    fs::remove_file(shards.join("a.002.shard")).expect("rm");
+    assert_eq!(run(&["recover", "--shards", s(&shards)]).0, 0);
+    assert!(shards.join("a.002.shard").exists());
+}
+
+#[test]
+fn a_zeroed_header_is_damage_and_options_do_not_repeat() {
+    let (file, shards) = sample("zeroed");
+    let path = shards.join("a.001.shard");
+    let good = fs::read(&path).expect("shard");
+    let mut b = good.clone();
+    b[8..128].fill(0);
+    fs::write(&path, b).expect("write");
+    assert_eq!(run(&["recover", "--shards", s(&shards)]).0, 0);
+    assert_eq!(fs::read(&path).expect("shard"), good);
+    let twice = [
+        "encode",
+        "--in",
+        s(&file),
+        "--in",
+        s(&file),
+        "--out",
+        s(&shards),
+    ];
+    assert!(run(&twice).1.contains("given twice"));
+}
+
+/// `/proc` files say they are empty.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_that_understates_its_size_is_refused() {
+    let d = dir("proc");
+    let (rc, out) = run(&["encode", "--in", "/proc/cpuinfo", "--out", s(&d.join("s"))]);
+    assert!(rc == 2 && out.contains("reported size"), "{out}");
 }
 
 #[cfg(target_os = "linux")]
